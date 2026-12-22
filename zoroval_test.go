@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -478,3 +479,277 @@ func TestLargestSpanFitsGateway(t *testing.T) {
 
 // Computed with the Python SDK's rule.
 const samplesPython = "0 1 4 7 9 13 15 "
+
+func TestFlushWakesBackoffSleep(t *testing.T) {
+	g := newGateway(t)
+	var tries atomic.Int32
+	firstFailed := make(chan struct{})
+	g.handle = func(w http.ResponseWriter, r *http.Request) bool {
+		if tries.Add(1) == 1 {
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			close(firstFailed)
+			return true
+		}
+		return false
+	}
+	begin(t, g.URL)
+	_, turn := StartTrace(context.Background(), "retry-on-flush")
+	turn.End()
+	select {
+	case <-firstFailed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first send attempt did not happen")
+	}
+	// Let send enter the 30s backoff select before calling Flush.
+	time.Sleep(50 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := Flush(ctx); err != nil {
+		t.Fatal(err, Status())
+	}
+	if took := time.Since(start); took > 2*time.Second {
+		t.Errorf("Flush took %v, expected backoff sleep to wake immediately", took)
+	}
+	if s := Status(); s.Sent != 1 || s.Dropped != 0 || s.Waiting != 0 {
+		t.Errorf("unexpected stats: %+v", s)
+	}
+	if tries.Load() != 2 {
+		t.Errorf("got %d tries, want 2", tries.Load())
+	}
+}
+
+func TestShutdownRespectsCallerDeadline(t *testing.T) {
+	g := newGateway(t)
+	g.handle = func(w http.ResponseWriter, r *http.Request) bool {
+		select {
+		case <-time.After(5500 * time.Millisecond):
+			return false
+		case <-r.Context().Done():
+			return true
+		}
+	}
+	Init(WithAPIKey(testKey), WithIngestURL(g.URL), WithServiceName("test"))
+	if active.Load() == nil {
+		t.Fatal("tracing did not start")
+	}
+	_, turn := StartTurn(context.Background(), "slow-shutdown")
+	turn.End()
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	start := time.Now()
+	if err := Shutdown(ctx); err != nil {
+		t.Fatalf("Shutdown should respect caller deadline past 5s: %v %+v", err, Status())
+	}
+	if took := time.Since(start); took < 5*time.Second {
+		t.Errorf("Shutdown returned too early: %v", took)
+	}
+	if s := Status(); s.Enabled || s.Sent != 1 || s.Waiting != 0 {
+		t.Errorf("unexpected final stats: %+v", s)
+	}
+}
+
+func TestAuthRefusalUnblocksFlush(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			g := newGateway(t)
+			g.handle = func(w http.ResponseWriter, r *http.Request) bool {
+				time.Sleep(50 * time.Millisecond)
+				w.WriteHeader(code)
+				_, _ = io.WriteString(w, `{"message":"bad key"}`)
+				return true
+			}
+			begin(t, g.URL)
+			for i := 0; i < 3; i++ {
+				_, turn := StartTrace(context.Background(), fmt.Sprintf("refused-%d", i))
+				turn.End()
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			start := time.Now()
+			if err := Flush(ctx); err != nil {
+				t.Fatalf("Flush should unblock on HTTP %d: %v %+v", code, err, Status())
+			}
+			if took := time.Since(start); took > 2*time.Second {
+				t.Errorf("Flush took %v, want prompt unblock on HTTP %d", took, code)
+			}
+			if active.Load() != nil {
+				t.Errorf("expected client to self-disable on HTTP %d", code)
+			}
+			var s Stats
+			for i := 0; i < 50; i++ {
+				s = Status()
+				if s.Waiting == 0 {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if s.Enabled || s.Sent != 0 || s.Dropped != 3 || s.Waiting != 0 {
+				t.Errorf("unexpected final stats on HTTP %d: %+v", code, s)
+			}
+			if !strings.Contains(s.LastError, fmt.Sprint(code)) {
+				t.Errorf("LastError %q missing %d", s.LastError, code)
+			}
+		})
+	}
+}
+
+func TestBackoffDelayJitter(t *testing.T) {
+	for failures := 0; failures <= 10; failures++ {
+		wantMax := min(500*time.Millisecond<<min(failures, 7), time.Minute)
+		wantMin := wantMax / 2
+		seen := map[time.Duration]bool{}
+		for i := 0; i < 200; i++ {
+			d := backoffDelay(failures)
+			if d < wantMin || d > wantMax {
+				t.Fatalf("failures=%d: got %v, want [%v, %v]", failures, d, wantMin, wantMax)
+			}
+			seen[d] = true
+		}
+		if len(seen) < 2 {
+			t.Errorf("failures=%d: expected jittered durations, saw only %v", failures, seen)
+		}
+	}
+}
+
+type scriptBody struct {
+	data       []byte
+	readErr    error
+	panicClose bool
+	sent       bool
+}
+
+func (b *scriptBody) Read(p []byte) (int, error) {
+	if !b.sent && len(b.data) > 0 {
+		b.sent = true
+		n := copy(p, b.data)
+		return n, nil
+	}
+	if b.readErr != nil {
+		return 0, b.readErr
+	}
+	return 0, io.EOF
+}
+
+func (b *scriptBody) Close() error {
+	if b.panicClose {
+		panic("close boom")
+	}
+	return nil
+}
+
+func callMiddlewareDroppedBody(mw func(*http.Request, func(*http.Request) (*http.Response, error)) (*http.Response, error)) {
+	req, _ := http.NewRequest("POST", "https://api.openai.com/v1/chat/completions", bytes.NewReader(make([]byte, 100<<10)))
+	resp, err := mw(req, func(r *http.Request) (*http.Response, error) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		return &http.Response{
+			StatusCode: 200,
+			Header:     http.Header{},
+			Body:       &scriptBody{data: bytes.Repeat([]byte("a"), 64<<10)},
+		}, nil
+	})
+	if err != nil {
+		return
+	}
+	// Intentionally read only part of the body and return without Close.
+	_, _ = resp.Body.Read(make([]byte, 1024))
+}
+
+func TestCaptureReleasesBudgetOnErrorsAndUnclosedBody(t *testing.T) {
+	t.Run("transport panic", func(t *testing.T) {
+		g := newGateway(t)
+		begin(t, g.URL)
+		c := active.Load()
+		req, _ := http.NewRequest("POST", "https://api.openai.com/v1/chat/completions", bytes.NewReader(make([]byte, 100<<10)))
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			_, _ = Middleware()(req, func(r *http.Request) (*http.Response, error) {
+				_, _ = io.Copy(io.Discard, r.Body)
+				panic("transport boom")
+			})
+		}()
+		if caught != "transport boom" {
+			t.Fatalf("expected panic to propagate, got %v", caught)
+		}
+		flushNow(t)
+		if used := c.budget.used.Load(); used != 0 {
+			t.Errorf("budget leaked after transport panic: %d", used)
+		}
+	})
+
+	t.Run("body read error", func(t *testing.T) {
+		g := newGateway(t)
+		begin(t, g.URL)
+		c := active.Load()
+		req, _ := http.NewRequest("POST", "https://api.openai.com/v1/chat/completions", bytes.NewReader(make([]byte, 100<<10)))
+		readErr := errors.New("reset by peer")
+		resp, err := Middleware()(req, func(r *http.Request) (*http.Response, error) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{},
+				Body:       &scriptBody{data: bytes.Repeat([]byte("a"), 64<<10), readErr: readErr},
+			}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.ReadAll(resp.Body); !errors.Is(err, readErr) {
+			t.Fatalf("got err %v, want %v", err, readErr)
+		}
+		flushNow(t)
+		if used := c.budget.used.Load(); used != 0 {
+			t.Errorf("budget leaked after body read error: %d", used)
+		}
+	})
+
+	t.Run("body close panic", func(t *testing.T) {
+		g := newGateway(t)
+		begin(t, g.URL)
+		c := active.Load()
+		req, _ := http.NewRequest("POST", "https://api.openai.com/v1/chat/completions", bytes.NewReader(make([]byte, 100<<10)))
+		resp, err := Middleware()(req, func(r *http.Request) (*http.Response, error) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{},
+				Body:       &scriptBody{data: bytes.Repeat([]byte("a"), 64<<10), panicClose: true},
+			}, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = resp.Body.Read(make([]byte, 1024))
+		var caught any
+		func() {
+			defer func() { caught = recover() }()
+			_ = resp.Body.Close()
+		}()
+		if caught != "close boom" {
+			t.Fatalf("expected close panic to propagate, got %v", caught)
+		}
+		flushNow(t)
+		if used := c.budget.used.Load(); used != 0 {
+			t.Errorf("budget leaked after body close panic: %d", used)
+		}
+	})
+
+	t.Run("unclosed body early return", func(t *testing.T) {
+		g := newGateway(t)
+		begin(t, g.URL)
+		c := active.Load()
+		callMiddlewareDroppedBody(Middleware())
+		if c.budget.used.Load() == 0 {
+			t.Fatal("expected capture budget to be held before GC")
+		}
+		for i := 0; i < 50 && c.budget.used.Load() != 0; i++ {
+			runtime.GC()
+			time.Sleep(10 * time.Millisecond)
+		}
+		if used := c.budget.used.Load(); used != 0 {
+			t.Errorf("budget leaked after unclosed body was dropped: %d", used)
+		}
+	})
+}

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	mrand "math/rand/v2"
 	"net/http"
 	"strconv"
 	"strings"
@@ -23,12 +24,14 @@ type outbox struct {
 	max   int
 	batch int
 	ready chan struct{}
-	hurry atomic.Int32 // flushes waiting: send at once
-	spare chan []byte  // buffers of sent spans, to use again
+	flush chan struct{} // wakes backoff sleep when Flush or Shutdown waits
+	hurry atomic.Int32  // flushes waiting: send at once
+	spare chan []byte   // buffers of sent spans, to use again
 }
 
 func (o *outbox) init(cfg *config) {
 	o.max, o.batch, o.ready = cfg.maxPendingBytes, cfg.maxBatchBytes, make(chan struct{}, 1)
+	o.flush = make(chan struct{}, 1)
 	o.spare = make(chan []byte, 8)
 }
 
@@ -61,6 +64,20 @@ func (o *outbox) reuse(spans [][]byte) {
 func (o *outbox) wake() {
 	select {
 	case o.ready <- struct{}{}:
+	default:
+	}
+}
+
+func (o *outbox) wakeFlush() {
+	select {
+	case o.flush <- struct{}{}:
+	default:
+	}
+}
+
+func (o *outbox) drainFlush() {
+	select {
+	case <-o.flush:
 	default:
 	}
 }
@@ -148,6 +165,7 @@ func (c *client) send() {
 			continue
 		}
 		b := work[0]
+		c.out.drainFlush()
 		p.begin()
 		outcome := c.post(hc, b, p)
 		switch {
@@ -183,22 +201,37 @@ func (c *client) send() {
 			if !outcome.off {
 				continue
 			}
-			// The key was refused: stop capturing, so nothing more is copied or kept.
-			active.CompareAndSwap(c, nil)
-			c.discard()
-			<-c.quit
+			// The key was refused: stop capturing, drop pending work, and unblock flush callers.
+			for _, rest := range work {
+				c.drop(int64(len(rest.spans)))
+			}
+			work = nil
+			c.disable()
 			return
 		}
 		c.lastError.Store(&outcome.reason)
-		wait := min(500*time.Millisecond<<min(failures, 7), time.Minute)
+		wait := backoffDelay(failures)
 		failures++
 		resetTimer(timer, max(wait, outcome.after))
 		select {
 		case <-c.quit:
 			return
+		case <-c.sending.Done():
+			return
+		case <-c.out.flush:
 		case <-timer.C:
 		}
 	}
+}
+
+// backoffDelay returns exponential backoff with equal jitter in [base/2, base].
+func backoffDelay(failures int) time.Duration {
+	base := min(500*time.Millisecond<<min(max(failures, 0), 7), time.Minute)
+	half := base / 2
+	if half <= 0 {
+		return base
+	}
+	return half + mrand.N(half+1)
 }
 
 func resetTimer(t *time.Timer, d time.Duration) {

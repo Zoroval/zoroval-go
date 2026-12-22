@@ -138,9 +138,10 @@ func ingestURLOK(raw string) bool {
 }
 
 var (
-	active atomic.Pointer[client]
-	final  atomic.Pointer[Stats] // what the last client had done when it stopped
-	initMu sync.Mutex
+	active     atomic.Pointer[client]
+	lastClient atomic.Pointer[client]
+	final      atomic.Pointer[Stats] // what the last client had done when it stopped
+	initMu     sync.Mutex
 )
 
 // Init starts tracing. Without a key it does nothing and the app runs as before. Calling it again
@@ -163,6 +164,7 @@ func Init(opts ...Option) {
 		return
 	}
 	c := newClient(cfg)
+	lastClient.Store(c)
 	c.start()
 	active.Store(c)
 }
@@ -175,8 +177,8 @@ func Flush(ctx context.Context) error {
 	return nil
 }
 
-// Shutdown sends what is waiting and stops tracing. It waits at most 5 seconds, less if ctx ends
-// first. Call it when the server stops, after the last request.
+// Shutdown sends what is waiting and stops tracing. If ctx has no deadline, it waits at most 5
+// seconds. Call it when the server stops, after the last request.
 func Shutdown(ctx context.Context) error {
 	initMu.Lock()
 	defer initMu.Unlock()
@@ -184,8 +186,11 @@ func Shutdown(ctx context.Context) error {
 	if c == nil {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+	}
 	c.unpaced.Store(true) // the app is stopping: finish quickly
 	err := c.flush(ctx)
 	c.stop()

@@ -117,7 +117,7 @@ func (a *app) examine(o doctorOptions, c *checks) {
 		c.add(fail, "gateway", "refused: the ingest URL must be https (http only for localhost)")
 		return
 	}
-	status, body := g.status("")
+	status, body := g.statusRetry("", 3)
 	switch {
 	case status == 401 || status == 403:
 		c.add(fail, "gateway", "the gateway refused the key (%s). Run `%s login --replace` or make a new key in the app.",
@@ -149,20 +149,46 @@ func (a *app) testTrace(g gateway, timeout time.Duration, c *checks) bool {
 	query := "?batch_id=" + batch + "&since=" + since(start.Add(-time.Second))
 	deadline := a.now().Add(timeout)
 	var state, turns object
+	lastStatus := 0
 	for a.now().Before(deadline) {
 		status, body := g.status(query)
-		state, turns = child(body, "batch"), child(body, "since")
-		if s := text(state, "status"); status == 200 && (s == "done" || s == "done_with_errors" || s == "failed") {
+		lastStatus = status
+		if status == 200 {
+			state, turns = child(body, "batch"), child(body, "since")
+			if s := text(state, "status"); s == "done" || s == "done_with_errors" || s == "failed" {
+				break
+			}
+		} else if !transientStatus(status) {
 			break
 		}
 		a.sleep(500 * time.Millisecond)
 	}
 	result := text(state, "status")
-	if result != "done" && result != "done_with_errors" {
-		c.add(fail, "test trace processed", "batch status %s after %.0fs", show(result), timeout.Seconds())
+	switch result {
+	case "done":
+		c.add(pass, "test trace processed", "batch %s, %.0f spans", result, number(state, "spans_received"))
+	case "done_with_errors":
+		detail := fmt.Sprintf("batch done_with_errors, %.0f spans", number(state, "spans_received"))
+		if errs, _ := turns["errors"].([]any); len(errs) > 0 {
+			parts := make([]string, 0, len(errs))
+			for _, e := range errs {
+				e, _ := e.(object)
+				parts = append(parts, fmt.Sprintf("%s: %.0f", show(text(e, "reason_code")), number(e, "count")))
+			}
+			detail += " (" + strings.Join(parts, ", ") + ")"
+		}
+		c.add(warn, "test trace processed", "%s", detail)
+	case "failed":
+		c.add(fail, "test trace processed", "batch status failed")
+		return false
+	default:
+		if result == "" && lastStatus != 200 {
+			c.add(fail, "test trace processed", "status check returned %s after %.0fs", statusText(lastStatus, "no reply"), timeout.Seconds())
+		} else {
+			c.add(fail, "test trace processed", "batch status %s after %.0fs", show(result), timeout.Seconds())
+		}
 		return false
 	}
-	c.add(pass, "test trace processed", "batch %s, %.0f spans", result, number(state, "spans_received"))
 	traces, _ := state["trace_ids"].([]any)
 	if len(traces) == 1 && number(turns, "turns") >= 2 {
 		c.add(pass, "grouping", "2 test turns with one conversation id became 1 trace")
@@ -176,19 +202,31 @@ func (a *app) testTrace(g gateway, timeout time.Duration, c *checks) bool {
 func (a *app) appTraffic(g gateway, wait time.Duration, c *checks) {
 	deadline := a.now().Add(wait)
 	first, recent := "", object{}
-	for {
+	lastStatus := 0
+	for attempt := 0; ; attempt++ {
 		status, body := g.status("?since=" + since(a.now().Add(-24*time.Hour)))
+		lastStatus = status
 		if status == 200 {
 			first, recent = text(body, "first_trace_received_at"), child(body, "since")
-		}
-		if first != "" || !a.now().Before(deadline) {
+			if first != "" || !a.now().Before(deadline) {
+				break
+			}
+		} else if !transientStatus(status) || (wait > 0 && !a.now().Before(deadline)) || (wait <= 0 && attempt >= 2) {
 			break
 		}
-		a.sleep(time.Second)
+		if wait > 0 {
+			a.sleep(time.Second)
+		} else {
+			a.sleep(500 * time.Millisecond)
+		}
 	}
 	switch {
 	case first != "":
 		c.add(pass, "first trace received", "app traces are arriving (first at %s)", first)
+	case lastStatus != 200 && wait > 0:
+		c.add(fail, "first trace received", "could not check app traces (%s).", statusText(lastStatus, "no reply"))
+	case lastStatus != 200:
+		c.add(warn, "first trace received", "could not check app traces (%s).", statusText(lastStatus, "no reply"))
 	case wait > 0:
 		c.add(fail, "first trace received", "no app traces yet. Run your app once, then `%s doctor --wait 60`.", command)
 	default:
@@ -220,8 +258,34 @@ func (g gateway) message(body object) string {
 	return orDefault(strings.ReplaceAll(text(body, "message"), g.key, "[key]"), "no message")
 }
 
+func transientStatus(status int) bool {
+	return status == 0 || status == 408 || status == 429 || status >= 500
+}
+
 func (g gateway) status(query string) (int, object) {
 	status, body, _ := g.app.call(http.MethodGet, g.url+"/v1/ingest/status"+query, g.header(), nil, 10*time.Second)
+	return status, body
+}
+
+func (g gateway) statusRetry(query string, attempts int) (int, object) {
+	var (
+		status int
+		body   object
+		header http.Header
+	)
+	delay := 500 * time.Millisecond
+	for i := 0; i < attempts; i++ {
+		status, body, header = g.app.call(http.MethodGet, g.url+"/v1/ingest/status"+query, g.header(), nil, 10*time.Second)
+		if !transientStatus(status) || i == attempts-1 {
+			return status, body
+		}
+		wait := delay
+		if n, err := strconv.Atoi(header.Get("Retry-After")); err == nil && n > 0 {
+			wait = min(time.Duration(n)*time.Second, 5*time.Second)
+		}
+		g.app.sleep(wait)
+		delay = min(2*delay, 2*time.Second)
+	}
 	return status, body
 }
 
@@ -251,7 +315,7 @@ func (g gateway) send(body []byte, batch string, deadline time.Time) string {
 			return ""
 		}
 		reason = statusText(status, "no reply") + " " + g.message(reply)
-		if status != 0 && status != 408 && status != 429 && status < 500 {
+		if !transientStatus(status) {
 			return reason
 		}
 		wait := delay

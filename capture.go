@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -134,18 +135,28 @@ func capture(req *http.Request, next func(*http.Request) (*http.Response, error)
 	}
 	k.start = time.Now()
 	k.own = k.start.Sub(begun)
+	wrapped := false
+	defer func() {
+		if !wrapped {
+			k.finish(nil)
+		}
+	}()
 	resp, err := next(traced)
 	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode == http.StatusSwitchingProtocols {
 		if resp != nil {
 			k.status = resp.StatusCode
 		}
+		wrapped = true
 		k.finish(err)
 		return resp, err
 	}
 	k.status = resp.StatusCode
 	k.contentType = resp.Header.Get("Content-Type")
 	k.encoding = resp.Header.Get("Content-Encoding")
-	resp.Body = &responseTee{ReadCloser: resp.Body, call: k}
+	tee := &responseTee{ReadCloser: resp.Body, call: k}
+	runtime.SetFinalizer(tee, func(t *responseTee) { t.call.finish(nil) })
+	resp.Body = tee
+	wrapped = true
 	return resp, nil
 }
 
@@ -219,13 +230,14 @@ func (t *responseTee) Read(p []byte) (int, error) {
 		k.mu.Unlock()
 	}
 	if err != nil {
+		runtime.SetFinalizer(t, nil)
 		k.finish(err)
 	}
 	return n, err
 }
 
 func (t *responseTee) Close() error {
-	err := t.ReadCloser.Close()
-	t.call.finish(nil)
-	return err
+	runtime.SetFinalizer(t, nil)
+	defer t.call.finish(nil)
+	return t.ReadCloser.Close()
 }
