@@ -157,7 +157,7 @@ func TestToolRunIgnoresOlderCall(t *testing.T) {
 	begin(t, g.URL)
 	id := "old"
 	url := provider(t, func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `{"model":"m","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"%s","function":{"name":"pay","arguments":"{\\"to\\":\\"%s\\"}"}}]}}]}`, id, id)
+		fmt.Fprintf(w, `{"model":"m","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"%s","function":{"name":"pay","arguments":"{\"to\":\"%s\"}"}}]}}]}`, id, id)
 	})
 	hc := &http.Client{Transport: Transport(nil)}
 	chat := Conversation(context.Background(), "pay")
