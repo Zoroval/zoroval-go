@@ -48,7 +48,7 @@ func reply(ctx context.Context, client openai.Client, chatID, userID, text strin
 | `openai-go`, `anthropic-sdk-go` | `option.WithMiddleware(zoroval.Middleware())` |
 | `go-openai` | `config.HTTPClient = &http.Client{Transport: zoroval.Transport(nil)}` |
 | `google.golang.org/genai`, Gemini API | `HTTPClient: &http.Client{Transport: zoroval.Transport(nil)}` |
-| `google.golang.org/genai`, Vertex AI | `HTTPClient: &http.Client{Transport: &oauth2.Transport{Source: tokens, Base: zoroval.Transport(nil)}}`, with `tokens` from `google.DefaultTokenSource(ctx, "https://www.googleapis.com/auth/cloud-platform")` |
+| `google.golang.org/genai`, Vertex AI | the same `HTTPClient`, then `config.UseDefaultCredentials()` before `genai.NewClient(ctx, config)`: with your own client, Google sign-in is not automatic |
 | Your own `net/http` calls | the same `http.Client` as `go-openai` |
 
 `zoroval.Transport(base)` keeps your own transport settings when you pass one.

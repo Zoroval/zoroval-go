@@ -32,8 +32,8 @@ jobs:
           go-version: ${{ matrix.go }}
           cache: false
       - run: test -z "$(gofmt -l .)"
-      - run: go vet .
-      - run: go test -race .
+      - run: go vet ./...
+      - run: go test -race ./...
   clients:
     runs-on: ubuntu-latest
     timeout-minutes: 10
