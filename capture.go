@@ -1,0 +1,213 @@
+package zoroval
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Everything in this file runs inside the app's model call. Allowed: reading the context, the clock,
+// copying bytes, and client.submit, which cannot block. Not allowed: parsing, encoding, logging,
+// network, disk, or reading anything the app has not asked for.
+
+// api is the wire format of a call.
+type api uint8
+
+const (
+	apiNone api = iota
+	apiOpenAIChat
+	apiOpenAIResponses
+)
+
+func routeOf(req *http.Request) api {
+	if req.Method != http.MethodPost || req.URL == nil || req.Body == nil {
+		return apiNone
+	}
+	path := strings.TrimSuffix(req.URL.Path, "/")
+	switch {
+	case strings.HasSuffix(path, "/chat/completions"):
+		return apiOpenAIChat
+	case strings.HasSuffix(path, "/responses"):
+		return apiOpenAIResponses
+	}
+	return apiNone
+}
+
+// Middleware traces the calls of a client that takes middleware, such as the official OpenAI client:
+//
+//	client := openai.NewClient(option.WithMiddleware(zoroval.Middleware()))
+func Middleware() func(*http.Request, func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+	return capture
+}
+
+// Transport traces the calls of any client that takes an *http.Client:
+//
+//	httpClient := &http.Client{Transport: zoroval.Transport(nil)}
+//
+// base does the real work; nil means http.DefaultTransport. Requests that are not model calls pass
+// through untouched.
+func Transport(base http.RoundTripper) http.RoundTripper {
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	return &transport{base}
+}
+
+type transport struct{ base http.RoundTripper }
+
+func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return capture(req, t.base.RoundTrip)
+}
+
+// CloseIdleConnections lets http.Client.CloseIdleConnections reach the real transport.
+func (t *transport) CloseIdleConnections() {
+	if c, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+type captureKey struct{}
+
+// call is one HTTP call to a model provider. After submit it belongs to the worker.
+type call struct {
+	client *client
+	api    api
+	host   string
+	port   string
+	parent spanContext
+
+	mu   sync.Mutex // the transport can still be sending while the app closes the reply
+	done bool
+	req  buffer
+	resp buffer
+
+	start, first, end time.Time
+	status            int
+	contentType       string
+	encoding          string
+	err               string // the call or the reply failed; empty when it did not
+	errType           string
+}
+
+func capture(req *http.Request, next func(*http.Request) (*http.Response, error)) (*http.Response, error) {
+	c := active.Load()
+	if c == nil {
+		return next(req)
+	}
+	route := routeOf(req)
+	if route == apiNone || req.Context().Value(captureKey{}) != nil { // already captured by an outer layer
+		return next(req)
+	}
+	k := &call{client: c, api: route, host: req.URL.Hostname(), port: req.URL.Port(), parent: spanFrom(req.Context())}
+	k.req = buffer{budget: &c.budget, max: c.cfg.maxCallBytes}
+	k.resp = k.req
+
+	// A RoundTripper must not change the request it was given, so the copy goes on a shallow clone.
+	traced := req.WithContext(context.WithValue(req.Context(), captureKey{}, true))
+	traced.Body = &requestTee{ReadCloser: req.Body, call: k}
+	if get := req.GetBody; get != nil {
+		traced.GetBody = func() (io.ReadCloser, error) { // sent again on a new connection: start over
+			body, err := get()
+			if err != nil {
+				return nil, err
+			}
+			k.restart()
+			return &requestTee{ReadCloser: body, call: k}, nil
+		}
+	}
+	k.start = time.Now()
+	resp, err := next(traced)
+	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode == http.StatusSwitchingProtocols {
+		if resp != nil {
+			k.status = resp.StatusCode
+		}
+		k.finish(err)
+		return resp, err
+	}
+	k.status = resp.StatusCode
+	k.contentType = resp.Header.Get("Content-Type")
+	k.encoding = resp.Header.Get("Content-Encoding")
+	resp.Body = &responseTee{ReadCloser: resp.Body, call: k}
+	return resp, nil
+}
+
+func (k *call) restart() {
+	k.mu.Lock()
+	if !k.done {
+		k.req.release()
+		k.req.over = false
+	}
+	k.mu.Unlock()
+}
+
+// finish hands the call to the worker, once.
+func (k *call) finish(err error) {
+	k.mu.Lock()
+	if k.done {
+		k.mu.Unlock()
+		return
+	}
+	k.done = true
+	k.end = time.Now()
+	if err != nil && err != io.EOF && !errors.Is(err, context.Canceled) {
+		k.err = err.Error()
+		k.errType = "APIConnectionError"
+		if errors.Is(err, context.DeadlineExceeded) {
+			k.errType = "APITimeoutError"
+		}
+	}
+	k.mu.Unlock()
+	k.client.submit(record{call: k})
+}
+
+type requestTee struct {
+	io.ReadCloser
+	call *call
+}
+
+func (t *requestTee) Read(p []byte) (int, error) {
+	n, err := t.ReadCloser.Read(p)
+	if n > 0 {
+		k := t.call
+		k.mu.Lock()
+		if !k.done {
+			k.req.write(p[:n])
+		}
+		k.mu.Unlock()
+	}
+	return n, err
+}
+
+type responseTee struct {
+	io.ReadCloser
+	call *call
+}
+
+func (t *responseTee) Read(p []byte) (int, error) {
+	n, err := t.ReadCloser.Read(p)
+	k := t.call
+	if n > 0 {
+		k.mu.Lock()
+		if !k.done {
+			if k.first.IsZero() {
+				k.first = time.Now()
+			}
+			k.resp.write(p[:n])
+		}
+		k.mu.Unlock()
+	}
+	if err != nil {
+		k.finish(err)
+	}
+	return n, err
+}
+
+func (t *responseTee) Close() error {
+	err := t.ReadCloser.Close()
+	t.call.finish(nil)
+	return err
+}

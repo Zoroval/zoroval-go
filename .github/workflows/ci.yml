@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "30 2 * * *" # nightly, with the newest client libraries
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ["1.22.x", stable]
+    env:
+      GOTOOLCHAIN: local # really build with this version
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet .
+      - run: go test -race .
+  clients:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: clienttest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      # A new release of a client can break capture without any change here.
+      - if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: go get -u -t ./... && go mod tidy
+      - run: go test -race .
+  speed:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - run: go test -run xxx -bench InsideCall -benchtime 300x .
+      - run: ZOROVAL_LOAD_TEST=light go test -run UnderLoad -v .
+      - run: ZOROVAL_LOAD_TEST=heavy go test -run UnderLoad -v .
