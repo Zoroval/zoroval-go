@@ -48,14 +48,14 @@ func reply(ctx context.Context, client openai.Client, chatID, userID, text strin
 | `openai-go`, `anthropic-sdk-go` | `option.WithMiddleware(zoroval.Middleware())` |
 | `go-openai` | `config.HTTPClient = &http.Client{Transport: zoroval.Transport(nil)}` |
 | `google.golang.org/genai`, Gemini API | `HTTPClient: &http.Client{Transport: zoroval.Transport(nil)}` |
-| `google.golang.org/genai`, Vertex AI | the same `HTTPClient`, then `config.UseDefaultCredentials()` before `genai.NewClient(ctx, config)`: with your own client, Google sign-in is not automatic |
+| `google.golang.org/genai`, Vertex AI | the same `HTTPClient`, then `config.UseDefaultCredentials()` before `genai.NewClient(ctx, config)` (a custom `HTTPClient` disables automatic ADC lookup) |
 | Your own `net/http` calls | the same `http.Client` as `go-openai` |
 
 `zoroval.Transport(base)` keeps your own transport settings when you pass one.
 
 ## Stop your server cleanly
 
-Go does not run `defer` when a process is stopped by a signal, as happens on every deploy. Call `zoroval.Shutdown` after the server has finished its last request. It waits at most 5 seconds.
+Go does not run deferred functions on OS termination signals (such as SIGTERM during deploys). Call `zoroval.Shutdown(ctx)` after your server finishes in-flight requests to flush pending traces (respects the context deadline, defaulting to 5 seconds if none is set).
 
 ```go
 ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -84,23 +84,25 @@ zoroval.Shutdown(wait)
 
 Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`, or the matching `With...` option.
 
-## Speed
+## Performance and reliability
 
-During a model call the SDK copies the bytes that pass and hands them to a background worker. On a laptop that takes about 0.01 ms for a 100 KB prompt and 0.06 ms for 1 MB. Reading, redaction and sending happen in the background, within a tenth of the CPU your app may use. When more arrives than that can handle for long, traces are dropped and counted in `Status().Dropped`.
+Tracing is non-blocking and fail-open. On the request path, the SDK only buffers request and response bytes in memory; parsing, redaction, and HTTP delivery run in background goroutines with bounded CPU and memory. Under sustained backpressure or network outages, excess traces are dropped rather than blocking your app, and counted in `Status().Dropped`.
 
-Each model call's span carries `zoroval.sdk.overhead_us`, the time the SDK took inside that call.
+Each model call span records `zoroval.sdk.overhead_us` (microseconds spent in the SDK on the call path). To benchmark in-call overhead in your own environment, run:
 
-Measure it yourself: `go test -run xxx -bench InsideCall .`
+```bash
+go test -run xxx -bench InsideCall .
+```
 
 ## Privacy
 
-Prompts, outputs and tool calls are sent as they are unless you turn on redaction. Images, audio and files are not sent, only a placeholder and the link when there is one.
+Prompts, outputs, and tool calls are sent as captured unless redaction is enabled. Binary media (images, audio, and files) is never uploaded; only a placeholder and URL (if present) are recorded.
 
-`zoroval.Init(zoroval.WithBasicRedaction())` replaces payment card numbers, email addresses, phone numbers, Aadhaar and PAN numbers, and API keys with labels before anything leaves your app. It matches patterns, so it can miss a value written in an unusual way. It does not find names or addresses.
+`zoroval.Init(zoroval.WithBasicRedaction())` redacts common sensitive patterns in-process before data leaves your app: payment cards, email addresses, phone numbers, Aadhaar and PAN numbers, and known API keys or tokens. Pattern-based redaction does not detect arbitrary names or street addresses and may miss non-standard formats.
 
-`zoroval.WithRedactFunc(fn)` runs your own function on every text. If it panics, that field is not sent.
+For custom rules, pass `zoroval.WithRedactFunc(fn)`. It runs on every text field; if it panics, that field is omitted rather than sent raw.
 
-User ids, conversation ids, tags and span names are sent as you set them.
+User IDs, conversation IDs, tags, and span names are sent as provided.
 
 ## License
 
