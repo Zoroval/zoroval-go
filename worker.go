@@ -140,7 +140,7 @@ func (c *client) process(r record, p *pacer) {
 	if r.call != nil {
 		s = c.readCall(r.call, p)
 	} else {
-		if r.obs.kind == "tool" && r.obs.callID == "" && !c.tools.claim(r.obs) {
+		if r.obs.kind == "tool" && r.obs.callID == "" && !c.tools.claim(r.obs, false) {
 			c.tools.hold(r.obs) // the reply that asked for it may still be open
 			return
 		}

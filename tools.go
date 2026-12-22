@@ -49,15 +49,18 @@ func (t *toolLinks) ask(s *span, calls []toolCall) {
 }
 
 // claim finds the one call this run answers. Two that fit equally well are left alone: a wrong link is
-// worse than none.
-func (t *toolLinks) claim(o *Observation) bool {
+// worse than none. The reply that asked for this run may not have been read yet, so at first only a call
+// from the same turn with the same arguments counts. An older call that was never run must not be taken
+// for it. Once the run has waited (waited is true), any single call of that name in the chat will do.
+func (t *toolLinks) claim(o *Observation, waited bool) bool {
 	conversation := ""
 	if o.self.conversation != nil {
 		conversation = conversationID(o.self.conversation.id)
 	}
 	var fits []int
 	for i, a := range t.asked {
-		if a.name == o.name && (a.trace == o.self.trace || conversation != "" && a.conversation == conversation) {
+		same := a.trace == o.self.trace && sameJSON(a.arguments, o.input)
+		if a.name == o.name && (same || waited && (a.trace == o.self.trace || conversation != "" && a.conversation == conversation)) {
 			fits = append(fits, i)
 		}
 	}
@@ -85,7 +88,8 @@ func (t *toolLinks) hold(o *Observation) {
 func (t *toolLinks) release(c *client, all bool, p *pacer) {
 	now, keepers := time.Now(), t.held[:0]
 	for _, h := range t.held {
-		if !t.claim(h.run) && !all && now.Before(h.until) {
+		waited := all || !now.Before(h.until)
+		if !t.claim(h.run, waited) && !waited {
 			keepers = append(keepers, h)
 			continue
 		}

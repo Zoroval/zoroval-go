@@ -151,6 +151,40 @@ func TestToolRunsLinkToCalls(t *testing.T) {
 	}
 }
 
+// An older call that was never run must not be taken for the one in a reply that is still being read.
+func TestToolRunIgnoresOlderCall(t *testing.T) {
+	g := newGateway(t)
+	begin(t, g.URL)
+	id := "old"
+	url := provider(t, func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"model":"m","choices":[{"index":0,"message":{"role":"assistant","tool_calls":[{"id":"%s","function":{"name":"pay","arguments":"{\\"to\\":\\"%s\\"}"}}]}}]}`, id, id)
+	})
+	hc := &http.Client{Transport: Transport(nil)}
+	chat := Conversation(context.Background(), "pay")
+	ctx, turn := StartTurn(chat, "first")
+	_, _ = post(t, hc, ctx, url+"/v1/chat/completions", `{"model":"m","messages":[]}`)
+	turn.End() // "old" is never run
+
+	id = "new"
+	ctx, turn = StartTurn(chat, "second")
+	req, _ := http.NewRequestWithContext(ctx, "POST", url+"/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[]}`))
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, run := StartTool(ctx, "pay", `{"to":"new"}`)
+	run.End()
+	time.Sleep(50 * time.Millisecond)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	turn.End()
+	time.Sleep(400 * time.Millisecond)
+	flushNow(t)
+	if got := g.named(t, "execute_tool pay").attrs["gen_ai.tool.call.id"]; got != "new" {
+		t.Error("linked to", got)
+	}
+}
+
 func TestRetriesAreOneCall(t *testing.T) {
 	g := newGateway(t)
 	begin(t, g.URL)
