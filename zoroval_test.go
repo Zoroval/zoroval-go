@@ -450,6 +450,7 @@ func TestShutdownWhenGatewayHangs(t *testing.T) {
 func TestLargestSpanFitsGateway(t *testing.T) {
 	g := newGateway(t)
 	begin(t, g.URL)
+	active.Load().unpaced.Store(true) // this is about size, not pace
 	big := strings.Repeat("words \\n", 1<<19)
 	url := provider(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body)

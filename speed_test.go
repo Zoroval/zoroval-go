@@ -84,6 +84,38 @@ func BenchmarkInsideCall(b *testing.B) {
 	}
 }
 
+// BenchmarkCapacity reports how much prompt text the background can handle within its share of the CPU.
+// More than this for a long time means dropped traces.
+func BenchmarkCapacity(b *testing.B) {
+	body := prompt(1 << 20)
+	answer := roundTrip(func(r *http.Request) (*http.Response, error) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(chatReply))}, nil
+	})
+	for _, procs := range []int{1, 2, 4} {
+		if procs > runtime.NumCPU() {
+			continue
+		}
+		b.Run(fmt.Sprintf("cpus=%d", procs), func(b *testing.B) {
+			defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(procs))
+			begin(b, httptestDiscard(b), WithBasicRedaction())
+			start := time.Now()
+			for i := 0; i < b.N; i++ {
+				req, _ := http.NewRequest("POST", "https://api.openai.com/v1/chat/completions", bytes.NewReader(body))
+				resp, _ := Transport(answer).RoundTrip(req)
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+			_ = Flush(context.Background())
+			b.ReportMetric(float64(b.N)/time.Since(start).Seconds(), "MB/s")
+			b.ReportMetric(0, "ns/op")
+			if s := Status(); s.Dropped+s.Trimmed > 0 {
+				b.Fatalf("%+v", s)
+			}
+		})
+	}
+}
+
 func httptestDiscard(t testing.TB) string {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

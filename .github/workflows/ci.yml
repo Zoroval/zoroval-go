@@ -61,5 +61,6 @@ jobs:
           go-version: stable
           cache: false
       - run: go test -run xxx -bench InsideCall -benchtime 300x .
+      - run: go test -run xxx -bench Capacity -benchtime 20x .
       - run: ZOROVAL_LOAD_TEST=light go test -run UnderLoad -v .
       - run: ZOROVAL_LOAD_TEST=heavy go test -run UnderLoad -v .
