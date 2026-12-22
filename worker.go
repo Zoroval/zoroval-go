@@ -13,7 +13,7 @@ import (
 // record is one finished piece of work handed from the app to the worker.
 type record struct {
 	call *call
-	root *Observation
+	obs  *Observation
 }
 
 type client struct {
@@ -37,6 +37,9 @@ type client struct {
 	lastError atomic.Pointer[string]
 	logged    sync.Map
 
+	poke    chan struct{}        // tells the worker that someone waits for everything
+	retries retries              // worker only
+	tools   toolLinks            // worker only
 	chained map[traceID]struct{} // traces whose calls continue an earlier OpenAI response; worker only
 
 	// Buffers reused from one record to the next. Worker only.
@@ -44,7 +47,7 @@ type client struct {
 }
 
 func newClient(cfg *config) *client {
-	c := &client{cfg: cfg, records: make(chan record, cfg.maxQueueRecords), quit: make(chan struct{}),
+	c := &client{cfg: cfg, records: make(chan record, cfg.maxQueueRecords), quit: make(chan struct{}), poke: make(chan struct{}, 1),
 		chained: map[traceID]struct{}{}}
 	c.budget.max = cfg.maxCaptureBytes
 	c.sending, c.cancel = context.WithCancel(context.Background())
@@ -91,13 +94,35 @@ func (c *client) drop(n int64) {
 func (c *client) work() {
 	defer c.stopped.Done()
 	p := newPacer(c)
+	tick := time.NewTimer(time.Hour)
+	defer tick.Stop()
 	for {
+		if c.retries.waiting()+c.tools.waiting() > 0 {
+			resetTimer(tick, 250*time.Millisecond)
+		} else {
+			resetTimer(tick, time.Hour)
+		}
 		select {
 		case <-c.quit:
 			return
 		case r := <-c.records:
 			c.process(r, p)
+			continue
+		case <-tick.C:
+		case <-c.poke:
+			// Records that were handed over before the flush come first.
+			for more := true; more; {
+				select {
+				case r := <-c.records:
+					c.process(r, p)
+				default:
+					more = false
+				}
+			}
 		}
+		p.begin()
+		c.retries.release(c, c.out.hurry.Load() > 0)
+		c.tools.release(c, c.out.hurry.Load() > 0, p)
 	}
 }
 
@@ -115,14 +140,24 @@ func (c *client) process(r record, p *pacer) {
 	if r.call != nil {
 		s = c.readCall(r.call, p)
 	} else {
-		s = c.readRoot(r.root, p)
+		if r.obs.kind == "tool" && r.obs.callID == "" && !c.tools.claim(r.obs) {
+			c.tools.hold(r.obs) // the reply that asked for it may still be open
+			return
+		}
+		s = c.readObservation(r.obs, p)
 	}
 	if s == nil || !keep(s, c.cfg.sampleRate) {
 		c.waiting.Add(-1)
 		return
 	}
-	c.drop(int64(c.out.add(s.encode(p))))
+	encoded := s.encode(p)
+	if r.call != nil && c.retries.hold(r.call, encoded) {
+		return
+	}
+	c.queue(encoded)
 }
+
+func (c *client) queue(span []byte) { c.drop(int64(c.out.add(span))) }
 
 // trimBuffers lets go of buffers that one rare large call made grow.
 func (c *client) trimBuffers() {
@@ -143,6 +178,10 @@ func (c *client) flush(ctx context.Context) error {
 	c.out.hurry.Add(1)
 	defer c.out.hurry.Add(-1)
 	c.out.wake()
+	select {
+	case c.poke <- struct{}{}:
+	default:
+	}
 	target := c.sent.Load() + c.dropped.Load() + c.waiting.Load()
 	tick := time.NewTicker(5 * time.Millisecond)
 	defer tick.Stop()

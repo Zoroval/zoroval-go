@@ -21,6 +21,8 @@ const (
 	apiNone api = iota
 	apiOpenAIChat
 	apiOpenAIResponses
+	apiAnthropic
+	apiGemini
 )
 
 func routeOf(req *http.Request) api {
@@ -33,11 +35,16 @@ func routeOf(req *http.Request) api {
 		return apiOpenAIChat
 	case strings.HasSuffix(path, "/responses"):
 		return apiOpenAIResponses
+	case strings.HasSuffix(path, "/messages"):
+		return apiAnthropic
+	case strings.HasSuffix(path, ":generateContent"), strings.HasSuffix(path, ":streamGenerateContent"):
+		return apiGemini
 	}
 	return apiNone
 }
 
-// Middleware traces the calls of a client that takes middleware, such as the official OpenAI client:
+// Middleware traces the calls of a client that takes middleware, such as the official OpenAI and
+// Anthropic clients:
 //
 //	client := openai.NewClient(option.WithMiddleware(zoroval.Middleware()))
 func Middleware() func(*http.Request, func(*http.Request) (*http.Response, error)) (*http.Response, error) {
@@ -74,11 +81,14 @@ type captureKey struct{}
 
 // call is one HTTP call to a model provider. After submit it belongs to the worker.
 type call struct {
-	client *client
-	api    api
-	host   string
-	port   string
-	parent spanContext
+	client  *client
+	api     api
+	host    string
+	port    string
+	path    string
+	parent  spanContext
+	attempt string   // the client library's own retry count; empty when it does not say
+	key     retryKey // worker only
 
 	mu   sync.Mutex // the transport can still be sending while the app closes the reply
 	done bool
@@ -86,6 +96,7 @@ type call struct {
 	resp buffer
 
 	start, first, end time.Time
+	own               time.Duration // time this package took inside the call
 	status            int
 	contentType       string
 	encoding          string
@@ -98,11 +109,13 @@ func capture(req *http.Request, next func(*http.Request) (*http.Response, error)
 	if c == nil {
 		return next(req)
 	}
+	begun := time.Now()
 	route := routeOf(req)
 	if route == apiNone || req.Context().Value(captureKey{}) != nil { // already captured by an outer layer
 		return next(req)
 	}
-	k := &call{client: c, api: route, host: req.URL.Hostname(), port: req.URL.Port(), parent: spanFrom(req.Context())}
+	k := &call{client: c, api: route, host: req.URL.Hostname(), port: req.URL.Port(), path: req.URL.Path,
+		parent: spanFrom(req.Context()), attempt: req.Header.Get("X-Stainless-Retry-Count")}
 	k.req = buffer{budget: &c.budget, max: c.cfg.maxCallBytes}
 	k.resp = k.req
 
@@ -120,6 +133,7 @@ func capture(req *http.Request, next func(*http.Request) (*http.Response, error)
 		}
 	}
 	k.start = time.Now()
+	k.own = k.start.Sub(begun)
 	resp, err := next(traced)
 	if err != nil || resp == nil || resp.Body == nil || resp.StatusCode == http.StatusSwitchingProtocols {
 		if resp != nil {
@@ -173,9 +187,11 @@ func (t *requestTee) Read(p []byte) (int, error) {
 	n, err := t.ReadCloser.Read(p)
 	if n > 0 {
 		k := t.call
+		begun := time.Now()
 		k.mu.Lock()
 		if !k.done {
 			k.req.write(p[:n])
+			k.own += time.Since(begun)
 		}
 		k.mu.Unlock()
 	}
@@ -191,12 +207,14 @@ func (t *responseTee) Read(p []byte) (int, error) {
 	n, err := t.ReadCloser.Read(p)
 	k := t.call
 	if n > 0 {
+		begun := time.Now()
 		k.mu.Lock()
 		if !k.done {
 			if k.first.IsZero() {
-				k.first = time.Now()
+				k.first = begun
 			}
 			k.resp.write(p[:n])
+			k.own += time.Since(begun)
 		}
 		k.mu.Unlock()
 	}

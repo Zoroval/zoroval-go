@@ -72,11 +72,12 @@ func Conversation(ctx context.Context, id string, opts ...ConversationOption) co
 	return context.WithValue(ctx, contextKey{}, s)
 }
 
-// Observation is one open turn or trace. All methods are safe to call from several goroutines, after
+// Observation is one open turn, trace, step or tool run. All methods are safe to call from several goroutines, after
 // End, and when tracing is off.
 type Observation struct {
 	client *client
-	kind   string // "turn" or "trace"
+	kind   string // "turn", "trace", "step" or "tool"
+	callID string // tools: the model's id for this run, when the app gave it
 	name   string
 	self   spanContext
 	parent spanID
@@ -94,15 +95,37 @@ type Observation struct {
 // StartTurn starts one user turn. Pass the returned context to the model calls of the turn, and call
 // End when the answer is ready.
 func StartTurn(ctx context.Context, input string) (context.Context, *Observation) {
-	return startRoot(ctx, "turn", "turn", input)
+	return start(ctx, "turn", "turn", input)
 }
 
 // StartTrace starts one run of an agent or job that is not a chat.
 func StartTrace(ctx context.Context, name string) (context.Context, *Observation) {
-	return startRoot(ctx, "trace", name, "")
+	return start(ctx, "trace", name, "")
 }
 
-func startRoot(ctx context.Context, kind, name, input string) (context.Context, *Observation) {
+// StartStep starts one piece of work inside a turn or trace, such as a search in your own data.
+func StartStep(ctx context.Context, name string) (context.Context, *Observation) {
+	return start(ctx, "step", name, "")
+}
+
+// ToolOption adds detail to a tool run.
+type ToolOption func(*Observation)
+
+// ToolCallID says which of the model's tool calls this run answers. Without it the run is matched by name
+// and arguments.
+func ToolCallID(id string) ToolOption { return func(o *Observation) { o.callID = id } }
+
+// StartTool starts one run of a tool. arguments is the JSON text the model sent. Set the result with
+// SetOutput.
+func StartTool(ctx context.Context, name, arguments string, opts ...ToolOption) (context.Context, *Observation) {
+	ctx, o := start(ctx, "tool", name, arguments)
+	for _, opt := range opts {
+		o.set(func() { opt(o) })
+	}
+	return ctx, o
+}
+
+func start(ctx context.Context, kind, name, input string) (context.Context, *Observation) {
 	c := active.Load()
 	if c == nil {
 		return ctx, &Observation{done: true}
@@ -160,5 +183,5 @@ func (o *Observation) End() {
 	}
 	o.done, o.end = true, time.Now()
 	o.mu.Unlock()
-	o.client.submit(record{root: o}) // nothing writes to o after done
+	o.client.submit(record{obs: o}) // nothing writes to o after done
 }

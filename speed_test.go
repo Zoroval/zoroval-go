@@ -10,10 +10,12 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -148,6 +150,26 @@ func TestMain(m *testing.M) {
 				time.Sleep(2 * time.Millisecond)
 			}
 		}))
+		os.Exit(0)
+	}
+	if url := os.Getenv("ZOROVAL_STOP_TEST"); url != "" {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM)
+		defer stop()
+		Init()
+		hc := &http.Client{Transport: Transport(nil)}
+		calls := 0
+		for ctx.Err() == nil {
+			resp, err := hc.Post(url+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m","messages":[]}`))
+			if err != nil {
+				panic(err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			calls++
+			time.Sleep(5 * time.Millisecond)
+		}
+		_ = Shutdown(context.Background())
+		fmt.Println(calls)
 		os.Exit(0)
 	}
 	os.Exit(m.Run())

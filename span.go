@@ -135,32 +135,33 @@ func (s *span) setRoot(scope *conversationScope) {
 	}
 }
 
-// readRoot turns a finished turn or trace into its span.
-func (c *client) readRoot(o *Observation, p *pacer) *span {
-	s := c.newSpan(o.self, o.name, kindInternal, o.start, o.end)
+// readObservation turns a finished turn, trace, step or tool run into its span.
+func (c *client) readObservation(o *Observation, p *pacer) *span {
+	name, input, output := o.name, "zoroval.input", "zoroval.output"
+	if o.kind == "tool" {
+		name, input, output = "execute_tool "+o.name, "gen_ai.tool.call.arguments", "gen_ai.tool.call.result"
+	}
+	s := c.newSpan(o.self, name, kindInternal, o.start, o.end)
 	s.id, s.parent = o.self.span, o.parent
 	s.set("zoroval.observation.type", o.kind)
-	s.setRoot(o.self.conversation)
-	_, chained := c.chained[s.trace]
-	delete(c.chained, s.trace)
-	grouping := "ungrouped"
-	switch {
-	case o.self.conversation != nil:
-		grouping = "explicit"
-	case chained:
-		grouping = "response_chain"
-	case o.kind == "trace":
-		grouping = "not_chat"
-	default:
-		c.logOnce("ungrouped", "zoroval: a turn ran outside a conversation, so it becomes its own trace. "+
-			"Use zoroval.Conversation(ctx, chatID) and pass the context on.")
+	switch o.kind {
+	case "tool":
+		s.set("gen_ai.operation.name", "execute_tool")
+		s.set("gen_ai.tool.name", o.name)
+		s.set("gen_ai.tool.type", "function")
+		if o.callID != "" {
+			s.set("gen_ai.tool.call.id", o.callID)
+		}
+	case "turn", "trace":
+		s.setRoot(o.self.conversation)
+		s.set("zoroval.grouping", c.grouping(o))
 	}
-	s.set("zoroval.grouping", grouping)
+	limit := c.cfg.maxContentBytes / 3
 	if o.input != "" {
-		s.content("zoroval.input", o.input, c.cfg.maxContentBytes/3, p)
+		s.content(input, o.input, limit, p)
 	}
 	if o.output != "" {
-		s.content("zoroval.output", o.output, c.cfg.maxContentBytes/3, p)
+		s.content(output, o.output, limit, p)
 	}
 	if len(o.metadata) > 0 {
 		var m object
@@ -174,6 +175,22 @@ func (c *client) readRoot(o *Observation, p *pacer) *span {
 		s.fail("", o.err, p)
 	}
 	return s
+}
+
+func (c *client) grouping(o *Observation) string {
+	_, chained := c.chained[o.self.trace]
+	delete(c.chained, o.self.trace)
+	switch {
+	case o.self.conversation != nil:
+		return "explicit"
+	case chained:
+		return "response_chain"
+	case o.kind == "trace":
+		return "not_chat"
+	}
+	c.logOnce("ungrouped", "zoroval: a turn ran outside a conversation, so it becomes its own trace. "+
+		"Use zoroval.Conversation(ctx, chatID) and pass the context on.")
+	return "ungrouped"
 }
 
 // keep samples by conversation, with the same answer in every process and every Zoroval SDK.

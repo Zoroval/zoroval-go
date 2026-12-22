@@ -1,189 +1,12 @@
 package zoroval
 
 import (
-	"bufio"
-	"bytes"
-	"compress/gzip"
-	"io"
-	"net/http"
-	"sort"
-	"strconv"
 	"strings"
 )
 
 // Reading OpenAI calls: Chat Completions and Responses, streamed or not, from the official API and
 // the many providers that speak the same format. The span has the same shape as in the other
 // Zoroval SDKs. Worker only.
-
-// readCall turns a captured HTTP call into its span. nil means it was not a model call.
-func (c *client) readCall(k *call, p *pacer) *span {
-	s := c.newSpan(k.parent, "chat", kindClient, k.start, k.end)
-	s.id, s.parent = newSpanID(), k.parent.span
-	if !k.parent.hasParent() {
-		s.trace = newTraceID()
-		s.setRoot(k.parent.conversation)
-	}
-	s.set("gen_ai.operation.name", "chat")
-	s.set("gen_ai.provider.name", providerOf(k.host))
-	s.set("zoroval.observation.type", "generation")
-	s.set("server.address", k.host)
-	if port, err := strconv.ParseInt(k.port, 10, 64); err == nil {
-		s.set("server.port", port)
-	}
-
-	if k.req.over || k.resp.over {
-		c.trimmed.Add(1)
-	}
-	if k.req.over {
-		s.truncated++ // too large to keep: the call is recorded without its input
-		s.set("gen_ai.request.model", "")
-	} else {
-		c.scratch = k.req.appendTo(c.scratch[:0], p)
-		body, err := parseJSON(c.scratch, p)
-		if err != nil || k.api == apiOpenAIChat && get(body, "messages") == nil ||
-			k.api == apiOpenAIResponses && get(body, "input") == nil && get(body, "prompt") == nil && get(body, "previous_response_id") == nil {
-			return nil
-		}
-		s.readRequest(k.api, body, p)
-	}
-	k.req.release()
-
-	r := reply{api: k.api}
-	stream := strings.Contains(k.contentType, "text/event-stream")
-	switch {
-	case k.resp.over:
-		s.truncated++
-	case k.resp.size > 0:
-		c.scratch = k.resp.appendTo(c.scratch[:0], p)
-		data := c.scratch
-		if strings.EqualFold(k.encoding, "gzip") {
-			data = gunzip(data, c.cfg.maxCallBytes, p)
-		}
-		if k.status >= 400 {
-			body, _ := parseJSON(data, p)
-			s.fail(statusError(k.status), strings.TrimSpace(strconv.Itoa(k.status)+" "+str(get(body, "error", "message"))), p)
-		} else if stream {
-			events(data, p, r.observe)
-			if !k.first.IsZero() {
-				s.set("gen_ai.response.time_to_first_chunk", k.first.Sub(k.start).Seconds())
-			}
-		} else if body, err := parseJSON(data, p); err == nil {
-			r.complete(body)
-		}
-	case k.status >= 400:
-		s.fail(statusError(k.status), strconv.Itoa(k.status), p)
-	}
-	if k.err != "" && !s.failed {
-		s.fail(k.errType, k.err, p)
-	}
-	if k.status > 0 && k.status < 400 {
-		s.readReply(r.result(), p)
-	}
-	return s
-}
-
-func gunzip(data []byte, limit int64, p *pacer) []byte {
-	z, err := gzip.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil
-	}
-	var out bytes.Buffer
-	for int64(out.Len()) < limit {
-		if _, err := io.CopyN(&out, z, paceStride); err != nil {
-			break
-		}
-		p.tick()
-	}
-	return out.Bytes()
-}
-
-// events reads server-sent events and gives each JSON payload to observe.
-func events(data []byte, p *pacer, observe func(any)) {
-	r := bufio.NewReader(bytes.NewReader(data))
-	var payload []byte
-	flush := func() {
-		if len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]")) {
-			if v, err := keepJSON(payload, p); err == nil { // the next event reuses payload
-				observe(v)
-			}
-			p.tick()
-		}
-		payload = payload[:0]
-	}
-	for {
-		line, err := r.ReadSlice('\n')
-		var long []byte
-		for err == bufio.ErrBufferFull {
-			long = append(long, line...)
-			line, err = r.ReadSlice('\n')
-		}
-		if long != nil {
-			line = append(long, line...)
-		}
-		line = bytes.TrimRight(line, "\r\n")
-		if text, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			if len(payload) > 0 {
-				payload = append(payload, '\n')
-			}
-			payload = append(payload, bytes.TrimPrefix(text, []byte(" "))...)
-		} else if len(line) == 0 {
-			flush()
-		}
-		if err != nil {
-			flush()
-			return
-		}
-	}
-}
-
-func statusError(status int) string {
-	switch status {
-	case http.StatusBadRequest:
-		return "BadRequestError"
-	case http.StatusUnauthorized:
-		return "AuthenticationError"
-	case http.StatusForbidden:
-		return "PermissionDeniedError"
-	case http.StatusNotFound:
-		return "NotFoundError"
-	case http.StatusConflict:
-		return "ConflictError"
-	case http.StatusUnprocessableEntity:
-		return "UnprocessableEntityError"
-	case http.StatusTooManyRequests:
-		return "RateLimitError"
-	}
-	if status >= 500 {
-		return "InternalServerError"
-	}
-	return "APIError"
-}
-
-var providerHosts = [][2]string{
-	{"api.openai.com", "openai"}, {"openai.azure.com", "azure.ai.openai"}, {"services.ai.azure.com", "azure.ai.inference"},
-	{"models.inference.ai.azure.com", "azure.ai.inference"}, {"api.anthropic.com", "anthropic"}, {"api.groq.com", "groq"},
-	{"api.deepseek.com", "deepseek"}, {"openrouter.ai", "openrouter"}, {"api.mistral.ai", "mistral_ai"}, {"api.x.ai", "x_ai"},
-	{"api.perplexity.ai", "perplexity"}, {"generativelanguage.googleapis.com", "gcp.gemini"},
-	{"aiplatform.googleapis.com", "gcp.vertex_ai"}, {"api.together.xyz", "together_ai"}, {"api.together.ai", "together_ai"},
-	{"api.fireworks.ai", "fireworks"}, {"api.cerebras.ai", "cerebras"}, {"api.cohere.ai", "cohere"}, {"api.cohere.com", "cohere"},
-	{"dashscope.aliyuncs.com", "alibaba"}, {"dashscope-intl.aliyuncs.com", "alibaba"}, {"api.moonshot.ai", "moonshot"},
-}
-
-func providerOf(host string) string {
-	host = strings.TrimSuffix(strings.ToLower(host), ".")
-	if strings.HasPrefix(host, "bedrock") && (strings.HasSuffix(host, ".amazonaws.com") || strings.HasSuffix(host, ".api.aws")) {
-		return "aws.bedrock"
-	}
-	for _, p := range providerHosts {
-		if host == p[0] || strings.HasSuffix(host, "."+p[0]) {
-			return p[1]
-		}
-	}
-	if strings.Contains(host, "azure") {
-		return "azure.ai.openai"
-	}
-	return "openai"
-}
 
 // ---- request
 
@@ -194,34 +17,19 @@ var requestParams = [][2]string{
 	{"presence_penalty", "gen_ai.request.presence_penalty"}, {"seed", "gen_ai.request.seed"}, {"n", "gen_ai.request.choice.count"},
 }
 
-func (s *span) readRequest(format api, body any, p *pacer) {
-	model := str(get(body, "model"))
-	s.name = strings.TrimSpace("chat " + model)
-	s.set("gen_ai.request.model", model)
+func (r *reply) accepts(body any) bool {
+	if r.api == apiOpenAIChat {
+		return get(body, "messages") != nil
+	}
+	return get(body, "input") != nil || get(body, "prompt") != nil || get(body, "previous_response_id") != nil
+}
+
+func (r *reply) request(s *span, body any, p *pacer) {
+	s.model(str(get(body, "model")))
 	s.set("gen_ai.request.stream", isTrue(get(body, "stream")))
-	for _, param := range requestParams {
-		if n, ok := get(body, param[0]).(number); ok {
-			if i, err := strconv.ParseInt(string(n), 10, 64); err == nil {
-				s.set(param[1], i)
-			} else if f, ok := num(n); ok {
-				s.set(param[1], f)
-			}
-		}
-	}
-	switch stop := get(body, "stop").(type) {
-	case string:
-		s.set("gen_ai.request.stop_sequences", []string{stop})
-	case []any:
-		var all []string
-		for _, item := range stop {
-			all = append(all, str(item))
-		}
-		if len(all) > 0 {
-			s.set("gen_ai.request.stop_sequences", all)
-		}
-	}
+	s.params(body, requestParams, get(body, "stop"))
 	limit := s.client.cfg.maxContentBytes * 2 / 3
-	if format == apiOpenAIChat {
+	if r.api == apiOpenAIChat {
 		s.content("gen_ai.input.messages", chatInput(list(get(body, "messages")), p), limit, p)
 	} else {
 		if previous := str(get(body, "previous_response_id")); previous != "" {
@@ -249,10 +57,6 @@ func (s *span) readRequest(format api, body any, p *pacer) {
 		s.content("gen_ai.tool.definitions", tools, limit/4, p)
 	}
 }
-
-func textPart(text any) object { return object{{"type", "text"}, {"content", text}} }
-
-func message(role any, parts []any) object { return object{{"role", role}, {"parts", parts}} }
 
 func noted(text, notes any) object {
 	part := textPart(text)
@@ -309,10 +113,6 @@ func reasoningText(source any) string {
 	return b.String()
 }
 
-func reasoningMessage(text string) object {
-	return message("assistant", []any{object{{"type", "reasoning"}, {"content", text}}})
-}
-
 func chatParts(content, notes any) []any {
 	parts := contentParts(content)
 	if l := list(notes); len(l) > 0 {
@@ -326,12 +126,6 @@ func chatParts(content, notes any) []any {
 		}
 	}
 	return parts
-}
-
-type toolCall struct{ id, name, arguments any }
-
-func (t toolCall) part() object {
-	return object{{"type", "tool_call"}, {"id", t.id}, {"name", t.name}, {"arguments", t.arguments}}
 }
 
 func chatToolCalls(msg any) []toolCall {
@@ -479,61 +273,6 @@ func builtinParts(kind string, item any) []any {
 
 // ---- reply
 
-type result struct {
-	id, model    string
-	reasons      []string
-	messages     []any
-	calls        []toolCall
-	usage        any
-	errType, err string
-}
-
-func (s *span) readReply(r result, p *pacer) {
-	if r.id != "" {
-		s.set("gen_ai.response.id", r.id)
-	}
-	if r.model != "" {
-		s.set("gen_ai.response.model", r.model)
-	}
-	if len(r.reasons) > 0 {
-		s.set("gen_ai.response.finish_reasons", r.reasons)
-	}
-	for _, u := range []struct {
-		name  string
-		paths [][]string
-	}{
-		{"input_tokens", [][]string{{"prompt_tokens"}, {"input_tokens"}}},
-		{"output_tokens", [][]string{{"completion_tokens"}, {"output_tokens"}}},
-		{"cache_read.input_tokens", [][]string{{"prompt_tokens_details", "cached_tokens"}, {"input_tokens_details", "cached_tokens"}}},
-		{"reasoning.output_tokens", [][]string{{"completion_tokens_details", "reasoning_tokens"}, {"output_tokens_details", "reasoning_tokens"}}},
-	} {
-		for _, path := range u.paths {
-			if n, ok := num(get(r.usage, path...)); ok && (n > 0 || len(path) == 1) {
-				s.set("gen_ai.usage."+u.name, int64(n))
-				break
-			}
-		}
-	}
-	limit := s.client.cfg.maxContentBytes / 3
-	if len(r.messages) > 0 {
-		s.content("gen_ai.output.messages", r.messages, limit, p)
-	}
-	if len(r.calls) > 0 {
-		var calls []any
-		for _, c := range r.calls {
-			o := object{{"id", c.id}, {"name", c.name}}
-			if c.arguments != nil {
-				o = append(o, member{"arguments", c.arguments})
-			}
-			calls = append(calls, o)
-		}
-		s.content("zoroval.tool_calls", calls, limit, p)
-	}
-	if r.err != "" && !s.failed {
-		s.fail(r.errType, r.err, p)
-	}
-}
-
 // slot is one choice of a streamed chat reply.
 type slot struct {
 	text, reasoning, details, refusal strings.Builder
@@ -638,20 +377,11 @@ func (r *reply) observe(event any) {
 	}
 }
 
-func sortedKeys[V any](m map[int]V) []int {
-	keys := make([]int, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Ints(keys)
-	return keys
-}
-
 func (r *reply) result() result {
 	if r.api == apiOpenAIResponses {
 		return r.responses()
 	}
-	out := result{id: r.id, model: r.model, usage: r.usage, errType: "APIError", err: r.errMessage}
+	out := result{id: r.id, model: r.model, usage: openAIUsage(r.usage), errType: "APIError", err: r.errMessage}
 	add := func(reasoning string, parts []any, calls []toolCall, refusal string, finish any) {
 		if refusal != "" {
 			parts = append(parts, object{{"type", "refusal"}, {"content", refusal}})
@@ -669,7 +399,7 @@ func (r *reply) result() result {
 		}
 	}
 	if r.whole != nil {
-		out.id, out.model, out.usage = str(get(r.whole, "id")), str(get(r.whole, "model")), get(r.whole, "usage")
+		out.id, out.model, out.usage = str(get(r.whole, "id")), str(get(r.whole, "model")), openAIUsage(get(r.whole, "usage"))
 		for _, choice := range list(get(r.whole, "choices")) {
 			msg := get(choice, "message")
 			add(reasoningText(msg), chatParts(get(msg, "content"), get(msg, "annotations")), chatToolCalls(msg),
@@ -701,7 +431,7 @@ func (r *reply) responses() result {
 	out := result{id: r.id, model: r.model, err: r.errMessage}
 	items, reason := r.items, "incomplete"
 	if r.whole != nil {
-		out.id, out.model, out.usage = str(get(r.whole, "id")), str(get(r.whole, "model")), get(r.whole, "usage")
+		out.id, out.model, out.usage = str(get(r.whole, "id")), str(get(r.whole, "model")), openAIUsage(get(r.whole, "usage"))
 		items = list(get(r.whole, "output"))
 		reason = str(get(r.whole, "incomplete_details", "reason"))
 		if reason == "" {
@@ -738,4 +468,22 @@ func (r *reply) responses() result {
 		out.messages[last] = append(out.messages[last].(object), member{"finish_reason", reason})
 	}
 	return out
+}
+
+func openAIUsage(u any) usage {
+	first := func(paths ...[]string) *int64 {
+		for _, path := range paths {
+			if n, ok := num(get(u, path...)); ok {
+				i := int64(n)
+				return &i
+			}
+		}
+		return nil
+	}
+	return usage{
+		input:     first([]string{"prompt_tokens"}, []string{"input_tokens"}),
+		output:    first([]string{"completion_tokens"}, []string{"output_tokens"}),
+		cacheRead: first([]string{"prompt_tokens_details", "cached_tokens"}, []string{"input_tokens_details", "cached_tokens"}),
+		reasoning: first([]string{"completion_tokens_details", "reasoning_tokens"}, []string{"output_tokens_details", "reasoning_tokens"}),
+	}
 }
