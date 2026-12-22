@@ -17,14 +17,16 @@ type record struct {
 }
 
 type client struct {
-	cfg     *config
-	budget  budget
-	records chan record
-	quit    chan struct{}
-	sending context.Context // ends with quit, so a send in progress stops too
-	cancel  context.CancelFunc
-	stopped sync.WaitGroup
-	unpaced atomic.Bool
+	cfg      *config
+	budget   budget
+	records  chan record
+	quit     chan struct{}
+	quitOnce sync.Once
+	disabled atomic.Bool
+	sending  context.Context // ends with quit, so a send in progress stops too
+	cancel   context.CancelFunc
+	stopped  sync.WaitGroup
+	unpaced  atomic.Bool
 
 	out outbox
 	zip *gzip.Writer // sender only
@@ -62,21 +64,77 @@ func (c *client) start() {
 	go c.send()
 }
 
-func (c *client) stop() {
-	close(c.quit)
+func (c *client) closeQuit() {
+	c.quitOnce.Do(func() { close(c.quit) })
 	c.cancel()
+}
+
+func (c *client) stop() {
+	c.closeQuit()
 	c.stopped.Wait()
 }
 
 // submit is the only way from the app to the worker. It never waits: a full queue drops the record.
 func (c *client) submit(r record) {
+	if c.disabled.Load() {
+		r.release()
+		c.dropped.Add(1)
+		return
+	}
 	c.waiting.Add(1)
 	select {
 	case c.records <- r:
+		if c.disabled.Load() {
+			c.drainRecords()
+		}
 	default:
 		r.release()
 		c.drop(1)
 	}
+}
+
+func (c *client) drainRecords() {
+	for {
+		select {
+		case r := <-c.records:
+			r.release()
+			c.drop(1)
+		default:
+			return
+		}
+	}
+}
+
+func (c *client) drainDisabled() {
+	c.drainRecords()
+	if n := len(c.retries.failed); n > 0 {
+		clear(c.retries.failed)
+		c.retries.failed = c.retries.failed[:0]
+		c.drop(int64(n))
+	}
+	if n := len(c.tools.held); n > 0 {
+		clear(c.tools.held)
+		c.tools.held = c.tools.held[:0]
+		c.drop(int64(n))
+	}
+	c.discard()
+	c.storeFinal()
+}
+
+func (c *client) storeFinal() {
+	if lastClient.Load() == c {
+		s := c.stats()
+		final.Store(&s)
+	}
+}
+
+func (c *client) disable() {
+	c.disabled.Store(true)
+	c.discard()
+	c.drainRecords()
+	c.storeFinal()
+	active.CompareAndSwap(c, nil)
+	c.closeQuit()
 }
 
 func (r record) release() {
@@ -104,6 +162,9 @@ func (c *client) work() {
 		}
 		select {
 		case <-c.quit:
+			if c.disabled.Load() {
+				c.drainDisabled()
+			}
 			return
 		case r := <-c.records:
 			c.process(r, p)
@@ -129,6 +190,10 @@ func (c *client) work() {
 func (c *client) process(r record, p *pacer) {
 	defer r.release()
 	defer c.trimBuffers()
+	if c.disabled.Load() {
+		c.drop(1)
+		return
+	}
 	defer func() {
 		if e := recover(); e != nil { // a reply we cannot read must not stop the app or later traces
 			c.logOnce("panic", "zoroval: one trace could not be read and was dropped.")
@@ -157,7 +222,16 @@ func (c *client) process(r record, p *pacer) {
 	c.queue(encoded)
 }
 
-func (c *client) queue(span []byte) { c.drop(int64(c.out.add(span))) }
+func (c *client) queue(span []byte) {
+	if c.disabled.Load() {
+		c.drop(1)
+		return
+	}
+	c.drop(int64(c.out.add(span)))
+	if c.disabled.Load() {
+		c.discard()
+	}
+}
 
 // trimBuffers lets go of buffers that one rare large call made grow.
 func (c *client) trimBuffers() {
@@ -175,9 +249,13 @@ func (c *client) logOnce(key, message string) {
 }
 
 func (c *client) flush(ctx context.Context) error {
+	if c.disabled.Load() {
+		return nil
+	}
 	c.out.hurry.Add(1)
 	defer c.out.hurry.Add(-1)
 	c.out.wake()
+	c.out.wakeFlush()
 	select {
 	case c.poke <- struct{}{}:
 	default:
@@ -189,6 +267,8 @@ func (c *client) flush(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-c.quit:
+			return nil
 		case <-tick.C:
 		}
 	}

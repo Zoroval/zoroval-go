@@ -4,25 +4,34 @@ import (
 	"compress/gzip"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
 // fakeGateway plays the server that receives traces.
 type fakeGateway struct {
-	t          *testing.T
-	refuse     int
-	sends      []int // statuses for the first sends; then 200
-	batches    []string
-	trace      object
-	status     string
-	traceIDs   []string
-	since      object
-	first      any
-	asked      int
-	firstAfter int // the app's first trace is there after this many questions
-	events     []string
+	t             *testing.T
+	refuse        int
+	sends         []int // statuses for the first sends; then 200
+	initStatuses  []int
+	initCalls     int
+	pollStatuses  []int
+	pollCalls     int
+	sinceStatuses []int
+	sinceCalls    int
+	batchErrors   []object
+	batches       []string
+	trace         object
+	status        string
+	traceIDs      []string
+	since         object
+	first         any
+	asked         int
+	firstAfter    int // the app's first trace is there after this many questions
+	events        []string
 }
 
 func (g *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -61,8 +70,22 @@ func (g *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(200, object{})
 	case r.URL.Query().Get("batch_id") != "":
-		reply(200, object{"batch": object{"status": g.status, "spans_received": 4, "trace_ids": g.traceIDs}, "since": object{"turns": 2}})
+		g.pollCalls++
+		if g.pollCalls <= len(g.pollStatuses) {
+			reply(g.pollStatuses[g.pollCalls-1], object{"message": "try later"})
+			return
+		}
+		sinceBody := object{"turns": 2}
+		if len(g.batchErrors) > 0 {
+			sinceBody["errors"] = g.batchErrors
+		}
+		reply(200, object{"batch": object{"status": g.status, "spans_received": 4, "trace_ids": g.traceIDs}, "since": sinceBody})
 	case r.URL.Query().Get("since") != "":
+		g.sinceCalls++
+		if g.sinceCalls <= len(g.sinceStatuses) {
+			reply(g.sinceStatuses[g.sinceCalls-1], object{"message": "try later"})
+			return
+		}
 		g.asked++
 		first := g.first
 		if g.asked <= g.firstAfter {
@@ -70,6 +93,11 @@ func (g *fakeGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(200, object{"first_trace_received_at": first, "since": g.since})
 	default:
+		g.initCalls++
+		if g.initCalls <= len(g.initStatuses) {
+			reply(g.initStatuses[g.initCalls-1], object{"message": "try later"})
+			return
+		}
 		reply(200, object{"project_key": "shop"})
 	}
 }
@@ -187,4 +215,60 @@ func TestDoctorAppTraffic(t *testing.T) {
 		t.Fatal(err, out)
 	}
 	contains(t, fmt.Sprint(result.Checks), "first at 2026-01-02", "4 turns", "2 dropped spans", "too_large: 1")
+}
+
+type flakyFirstTransport struct {
+	failed atomic.Bool
+	next   http.RoundTripper
+}
+
+func (f *flakyFirstTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if !f.failed.Swap(true) {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return f.next.RoundTrip(r)
+}
+
+func TestDoctorRetriesTransientErrors(t *testing.T) {
+	g := newGateway(t)
+	g.initStatuses = []int{503, 429}
+	g.pollStatuses = []int{502}
+	g.sinceStatuses = []int{503}
+	ta := newTestApp(t, g.ServeHTTP)
+	ta.env[keyVar] = testKey
+	out := ta.cli(0, "doctor", "--root", t.TempDir())
+	contains(t, out, "[ok  ] gateway", "[ok  ] test trace processed: batch done, 4 spans", "[ok  ] grouping", "Doctor: all required checks passed.")
+	if g.initCalls != 3 || g.pollCalls != 2 || g.sinceCalls != 2 {
+		t.Errorf("calls: init=%d poll=%d since=%d, want 3/2/2", g.initCalls, g.pollCalls, g.sinceCalls)
+	}
+
+	g2 := newGateway(t)
+	ta2 := newTestApp(t, g2.ServeHTTP)
+	ta2.env[keyVar] = testKey
+	ta2.http.Transport = &flakyFirstTransport{next: ta2.http.Transport}
+	out2 := ta2.cli(0, "doctor", "--root", t.TempDir())
+	contains(t, out2, "[ok  ] gateway", "Doctor: all required checks passed.")
+}
+
+func TestDoctorSurfacesDoneWithErrors(t *testing.T) {
+	g := newGateway(t)
+	g.status = "done_with_errors"
+	g.batchErrors = []object{{"reason_code": "invalid_span", "count": 1}}
+	ta := newTestApp(t, g.ServeHTTP)
+	ta.env[keyVar] = testKey
+	out := ta.cli(0, "doctor", "--root", t.TempDir())
+	contains(t, out, "[warn] test trace processed: batch done_with_errors, 4 spans (invalid_span: 1)", "[ok  ] grouping")
+	if strings.Contains(out, "[ok  ] test trace processed") {
+		t.Errorf("done_with_errors must not be reported as pass:\n%s", out)
+	}
+
+	g2 := newGateway(t)
+	g2.status = "done_with_errors"
+	ta2 := newTestApp(t, g2.ServeHTTP)
+	ta2.env[keyVar] = testKey
+	out2 := ta2.cli(0, "doctor", "--root", t.TempDir())
+	contains(t, out2, "[warn] test trace processed: batch done_with_errors, 4 spans", "[ok  ] grouping")
+	if strings.Contains(out2, "[ok  ] test trace processed") {
+		t.Errorf("done_with_errors must not be reported as pass:\n%s", out2)
+	}
 }
