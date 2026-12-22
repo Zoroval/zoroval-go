@@ -193,6 +193,12 @@ func TestChatInConversation(t *testing.T) {
 	if used := active.Load().budget.used.Load(); used != 0 {
 		t.Error("captured bytes not given back:", used)
 	}
+	if err := Shutdown(context.Background()); err != nil {
+		t.Error(err)
+	}
+	if s := Status(); s.Enabled || s.Sent != 2 {
+		t.Error("final numbers lost after Shutdown:", s)
+	}
 }
 
 func TestStreamReachesAppAtOnce(t *testing.T) {

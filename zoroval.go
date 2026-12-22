@@ -139,6 +139,7 @@ func ingestURLOK(raw string) bool {
 
 var (
 	active atomic.Pointer[client]
+	final  atomic.Pointer[Stats] // what the last client had done when it stopped
 	initMu sync.Mutex
 )
 
@@ -188,6 +189,8 @@ func Shutdown(ctx context.Context) error {
 	c.unpaced.Store(true) // the app is stopping: finish quickly
 	err := c.flush(ctx)
 	c.stop()
+	s := c.stats()
+	final.Store(&s)
 	return err
 }
 
@@ -201,13 +204,21 @@ type Stats struct {
 	LastError string // why the last send failed; empty after a success
 }
 
-// Status returns the current Stats.
+// Status returns the current Stats. After Shutdown it returns the final ones.
 func Status() Stats {
-	c := active.Load()
-	if c == nil {
-		return Stats{}
+	if c := active.Load(); c != nil {
+		s := c.stats()
+		s.Enabled = true
+		return s
 	}
-	s := Stats{Enabled: true, Sent: c.sent.Load(), Dropped: c.dropped.Load(), Waiting: c.waiting.Load(), Trimmed: c.trimmed.Load()}
+	if s := final.Load(); s != nil {
+		return *s
+	}
+	return Stats{}
+}
+
+func (c *client) stats() Stats {
+	s := Stats{Sent: c.sent.Load(), Dropped: c.dropped.Load(), Waiting: c.waiting.Load(), Trimmed: c.trimmed.Load()}
 	if e := c.lastError.Load(); e != nil {
 		s.LastError = *e
 	}
