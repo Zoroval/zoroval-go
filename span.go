@@ -1,12 +1,14 @@
 package zoroval
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -42,6 +44,7 @@ type span struct {
 	room         int       // bytes of content this span may still carry
 	truncated    int
 	redacted     bool
+	userSet      bool
 }
 
 func (s *span) set(key string, value any) { s.put(key, value, nil) }
@@ -101,6 +104,47 @@ func conversationID(id string) string {
 	return id
 }
 
+func (c *config) formatUserID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if !c.hashUserID || isHashedUserID(trimmed) {
+		return trimmed
+	}
+	salt := c.userIDSalt
+	if salt == "" {
+		salt = defaultUserIDSalt
+	}
+	mac := hmac.New(sha256.New, []byte(salt))
+	_, _ = mac.Write([]byte(trimmed))
+	return "u_" + hex.EncodeToString(mac.Sum(nil))[:16]
+}
+
+func isHashedUserID(s string) bool {
+	if len(s) != 18 || !strings.HasPrefix(s, "u_") {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		b := s[i]
+		if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *span) setUser(raw string) {
+	if s.userSet {
+		return
+	}
+	if user := s.client.cfg.formatUserID(raw); user != "" {
+		s.userSet = true
+		s.set("zoroval.user.id", user)
+		s.set("user.id", user)
+	}
+}
+
 // newSpan starts a span with the attributes every span of its conversation carries.
 func (c *client) newSpan(sc spanContext, name string, kind int, start, end time.Time) *span {
 	s := &span{client: c, attrs: c.attrs[:0], room: c.cfg.maxContentBytes, trace: sc.trace, name: name, kind: kind, start: start, end: end}
@@ -117,10 +161,7 @@ func (s *span) setRoot(scope *conversationScope) {
 	if scope == nil {
 		return
 	}
-	if scope.user != "" {
-		s.set("zoroval.user.id", scope.user)
-		s.set("user.id", scope.user)
-	}
+	s.setUser(scope.user)
 	var tags []string
 	for _, tag := range scope.tags {
 		if r := []rune(tag); len(r) > maxTagRunes {

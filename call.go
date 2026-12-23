@@ -42,6 +42,8 @@ func (c *client) readCall(k *call, p *pacer) *span {
 	if !k.parent.hasParent() {
 		s.trace = newTraceID()
 		s.setRoot(k.parent.conversation)
+	} else if k.parent.conversation != nil && strings.TrimSpace(k.parent.conversation.user) != "" {
+		s.userSet = true
 	}
 	s.set("gen_ai.operation.name", "chat")
 	s.set("gen_ai.provider.name", providerOf(k.host, k.api))

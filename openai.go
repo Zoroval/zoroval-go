@@ -28,6 +28,8 @@ func (r *reply) request(s *span, body any, p *pacer) {
 	s.model(str(get(body, "model")))
 	s.set("gen_ai.request.stream", isTrue(get(body, "stream")))
 	s.params(body, requestParams, get(body, "stop"))
+	s.setUser(str(get(body, "user")))
+	s.setUser(str(get(body, "safety_identifier")))
 	limit := s.client.cfg.maxContentBytes * 2 / 3
 	if r.api == apiOpenAIChat {
 		s.content("gen_ai.input.messages", chatInput(list(get(body, "messages")), p), limit, p)
