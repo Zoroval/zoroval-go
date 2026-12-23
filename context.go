@@ -35,6 +35,7 @@ type spanContext struct {
 	conversation *conversationScope
 	trace        traceID
 	span         spanID
+	skip         bool
 }
 
 func (s spanContext) hasParent() bool { return s.span != spanID{} }
@@ -57,17 +58,34 @@ func Tags(tags ...string) ConversationOption {
 	return func(s *conversationScope) { s.tags = append(s.tags, tags...) }
 }
 
+// Ignore returns a context in which Zoroval tracing is suppressed for model calls and observations.
+// The flag is sticky and takes precedence over any active Conversation or parent span on ctx.
+func Ignore(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s := spanFrom(ctx)
+	if s.skip {
+		return ctx
+	}
+	s.skip = true
+	return context.WithValue(ctx, contextKey{}, s)
+}
+
 // Conversation returns a context in which every turn and model call joins one conversation. Pass the
 // returned context to the model call.
 func Conversation(ctx context.Context, id string, opts ...ConversationOption) context.Context {
 	if active.Load() == nil || id == "" {
 		return ctx
 	}
+	s := spanFrom(ctx)
+	if s.skip {
+		return ctx
+	}
 	scope := &conversationScope{id: id}
 	for _, opt := range opts {
 		opt(scope)
 	}
-	s := spanFrom(ctx)
 	s.conversation = scope
 	return context.WithValue(ctx, contextKey{}, s)
 }
@@ -127,7 +145,7 @@ func StartTool(ctx context.Context, name, arguments string, opts ...ToolOption) 
 
 func start(ctx context.Context, kind, name, input string) (context.Context, *Observation) {
 	c := active.Load()
-	if c == nil {
+	if c == nil || spanFrom(ctx).skip {
 		return ctx, &Observation{done: true}
 	}
 	s := spanFrom(ctx)

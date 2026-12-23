@@ -394,7 +394,8 @@ func testTraceBody(service string, now time.Time) []byte {
 			span(randomHex(8), turn, "zoroval doctor step", "step", t+1, t+4),
 			span(turn, "", "zoroval doctor turn", "turn", t, t+5,
 				str("zoroval.grouping", "explicit"),
-				str("zoroval.input", fmt.Sprintf(`"zoroval doctor test turn %d"`, i+1))))
+				str("zoroval.input", fmt.Sprintf(`"zoroval doctor test turn %d"`, i+1)),
+				str("zoroval.output", `"Your Zoroval Go setup is connected. This test trace clears once live conversations arrive."`)))
 	}
 	body, _ := json.Marshal(object{"resourceSpans": []object{{
 		"resource":   object{"attributes": []object{str("service.name", service), str("zoroval.sdk.name", sdkName), str("zoroval.sdk.version", version())}},

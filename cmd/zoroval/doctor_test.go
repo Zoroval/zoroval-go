@@ -152,6 +152,15 @@ func TestDoctorPasses(t *testing.T) {
 		}
 		if attrs["zoroval.observation.type"] == "turn" {
 			turns[s["spanId"]] = s["traceId"]
+			rawOut, ok := attrs["zoroval.output"].(string)
+			if !ok || rawOut == "" {
+				t.Errorf("turn span missing zoroval.output: %v", attrs)
+			} else {
+				var decoded string
+				if err := json.Unmarshal([]byte(rawOut), &decoded); err != nil || decoded == "" {
+					t.Errorf("turn zoroval.output is not a non-empty JSON string: %q (err=%v)", rawOut, err)
+				}
+			}
 		}
 	}
 	for _, s := range spans {

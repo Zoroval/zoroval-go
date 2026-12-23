@@ -79,10 +79,19 @@ zoroval.Shutdown(wait)
 | `StartTrace(ctx, name)` | One run of an agent or job that is not a chat. |
 | `StartStep(ctx, name)` | A piece of work inside it. |
 | `StartTool(ctx, name, arguments)` | One tool run. It is linked to the model's tool call. |
+| `Ignore(ctx)` | Suppresses tracing for model calls and observations under this context, even inside a conversation. |
 | `Flush(ctx)`, `Shutdown(ctx)` | Send what is waiting. |
-| `Status()` | How many spans were sent and dropped. |
+| `Status()` | How many spans were sent, dropped, and skipped. |
 
-Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`, `ZOROVAL_HASH_USER_ID`, `ZOROVAL_USER_ID_SALT`, or the matching `With...` option.
+Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`, `ZOROVAL_CAPTURE_UNGROUPED`, `ZOROVAL_HASH_USER_ID`, `ZOROVAL_USER_ID_SALT`, or the matching `With...` option.
+
+### Grouping and background calls
+
+- **User chat calls:** wrap with `zoroval.Conversation(ctx, chatID)` and pass that `ctx` to the model call.
+- **Non-chat jobs:** wrap with `zoroval.StartTrace(ctx, name)` and pass that `ctx` to the model call.
+- **Internal background helpers** (title generators, intent routers, topic workers): pass `zoroval.Ignore(ctx)` (for example, `zoroval.Ignore(context.WithoutCancel(ctx))`) or use an untraced client. `Ignore` is sticky and takes precedence over any active `Conversation` or parent span.
+
+By default, ungrouped model calls are still recorded (`ZOROVAL_CAPTURE_UNGROUPED=true`). To opt in to strict mode and skip model calls that have no active `Conversation`, parent span, or OpenAI Responses grouping field (`conversation`, `conversation.id`, or `previous_response_id`), pass `zoroval.WithCaptureUngrouped(false)` or set `ZOROVAL_CAPTURE_UNGROUPED=false`. Skipped calls are counted in `Status().SkippedUngrouped`.
 
 ## Performance and reliability
 

@@ -107,7 +107,7 @@ type call struct {
 
 func capture(req *http.Request, next func(*http.Request) (*http.Response, error)) (*http.Response, error) {
 	c := active.Load()
-	if c == nil {
+	if c == nil || spanFrom(req.Context()).skip {
 		return next(req)
 	}
 	begun := time.Now()

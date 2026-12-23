@@ -150,7 +150,7 @@ func (r *report) planCode(add func(string, ...any)) {
 		}
 	}
 	if len(bare) > 0 {
-		add("Pass the ctx of the chat turn to the model calls at %s. They start from an empty context now, so they do not join a chat.", places(bare))
+		add("Review model calls using an empty context at %s: pass the chat ctx for user chat calls, wrap non-chat jobs with `zoroval.StartTrace(ctx, name)`, or use `zoroval.Ignore(ctx)` / an untraced client for internal background helpers (title generators, intent routers, topic workers).", places(bare))
 	}
 
 	if len(r.Serverless) > 0 && !r.signaled("zoroval_flush") {
