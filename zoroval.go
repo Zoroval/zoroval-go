@@ -20,9 +20,10 @@ import (
 )
 
 const (
-	sdkName          = "zoroval-go"
-	version          = "0.1.1"
-	defaultIngestURL = "https://ingest.zoroval.com"
+	sdkName           = "zoroval-go"
+	version           = "0.2.0"
+	defaultIngestURL  = "https://ingest.zoroval.com"
+	defaultUserIDSalt = "zoroval:user_id:v1"
 )
 
 var keyPattern = regexp.MustCompile(`^zv_ingest_[a-z2-7]{12}_[0-9A-Za-z]{20,64}$`)
@@ -34,6 +35,8 @@ type config struct {
 	enabled                       bool
 	redactBasic                   bool
 	redactFunc                    func(string) string
+	hashUserID                    bool
+	userIDSalt                    string
 
 	maxCallBytes     int64 // captured bytes of one request or one reply
 	maxCaptureBytes  int64 // captured bytes held by all calls, until the worker has read them
@@ -82,6 +85,12 @@ func WithRedactFunc(fn func(text string) string) Option {
 	return func(c *config) { c.redactFunc = fn }
 }
 
+// WithHashUserID hashes user IDs locally with HMAC-SHA256 before they leave the app. Off by default.
+func WithHashUserID() Option { return func(c *config) { c.hashUserID = true } }
+
+// WithUserIDSalt sets the salt used when WithHashUserID is enabled. It is independent of the ingest key.
+func WithUserIDSalt(salt string) Option { return func(c *config) { c.userIDSalt = salt } }
+
 func resolve(opts []Option) *config {
 	c := &config{
 		apiKey:      os.Getenv("ZOROVAL_INGEST_KEY"),
@@ -89,6 +98,7 @@ func resolve(opts []Option) *config {
 		service:     envOr("ZOROVAL_SERVICE_NAME", os.Getenv("OTEL_SERVICE_NAME")),
 		environment: os.Getenv("ZOROVAL_ENVIRONMENT"),
 		release:     os.Getenv("ZOROVAL_RELEASE"),
+		userIDSalt:  os.Getenv("ZOROVAL_USER_ID_SALT"),
 		sampleRate:  1,
 		enabled:     true,
 
@@ -109,6 +119,10 @@ func resolve(opts []Option) *config {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ZOROVAL_ENABLED"))) {
 	case "0", "false", "no", "off":
 		c.enabled = false
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ZOROVAL_HASH_USER_ID"))) {
+	case "1", "true", "yes", "on":
+		c.hashUserID = true
 	}
 	for _, opt := range opts {
 		opt(c)

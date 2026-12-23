@@ -30,6 +30,7 @@ func (r *anthropicReply) request(s *span, body any, p *pacer) {
 	s.model(str(get(body, "model")))
 	s.set("gen_ai.request.stream", isTrue(get(body, "stream")))
 	s.params(body, anthropicParams, get(body, "stop_sequences"))
+	s.setUser(str(get(body, "metadata", "user_id")))
 	limit := s.client.cfg.maxContentBytes * 2 / 3
 	if parts := blockParts(get(body, "system")); len(parts) > 0 {
 		s.content("gen_ai.system_instructions", parts, limit, p)

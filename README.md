@@ -82,7 +82,7 @@ zoroval.Shutdown(wait)
 | `Flush(ctx)`, `Shutdown(ctx)` | Send what is waiting. |
 | `Status()` | How many spans were sent and dropped. |
 
-Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`, or the matching `With...` option.
+Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `ZOROVAL_RELEASE`, `ZOROVAL_SAMPLE_RATE`, `ZOROVAL_ENABLED`, `ZOROVAL_HASH_USER_ID`, `ZOROVAL_USER_ID_SALT`, or the matching `With...` option.
 
 ## Performance and reliability
 
@@ -102,7 +102,7 @@ Prompts, outputs, and tool calls are sent as captured unless redaction is enable
 
 For custom rules, pass `zoroval.WithRedactFunc(fn)`. It runs on every text field; if it panics, that field is omitted rather than sent raw.
 
-User IDs, conversation IDs, tags, and span names are sent as provided.
+User IDs are sent as provided by default (hashing is off by default). When no explicit `zoroval.User(id)` is set on the conversation, the SDK falls back to OpenAI `user` or `safety_identifier`, or Anthropic `metadata.user_id`, from the request body. To hash user IDs locally before they leave your app, enable `zoroval.WithHashUserID()` (or `ZOROVAL_HASH_USER_ID=true`), which computes a deterministic HMAC-SHA256 prefix (`u_<16 hex>`). Set an optional independent salt with `zoroval.WithUserIDSalt(salt)` (or `ZOROVAL_USER_ID_SALT`); the salt defaults to `zoroval:user_id:v1` and is never derived from your ingest key. Already-hashed `u_<16 hex>` values pass through unchanged. Conversation IDs, tags, and span names are sent as provided.
 
 ## License
 
