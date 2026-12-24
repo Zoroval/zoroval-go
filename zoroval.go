@@ -21,7 +21,7 @@ import (
 
 const (
 	sdkName           = "zoroval-go"
-	version           = "0.2.0"
+	version           = "0.3.0"
 	defaultIngestURL  = "https://ingest.zoroval.com"
 	defaultUserIDSalt = "zoroval:user_id:v1"
 )
