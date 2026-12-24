@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math/rand/v2"
+	"strings"
 	"sync"
 	"time"
 )
@@ -28,6 +29,7 @@ func newTraceID() (id traceID) {
 type conversationScope struct {
 	id, user string
 	tags     []string
+	runKind  string
 }
 
 // spanContext is what a new span needs to know about where it runs.
@@ -36,6 +38,7 @@ type spanContext struct {
 	trace        traceID
 	span         spanID
 	skip         bool
+	runKind      string
 }
 
 func (s spanContext) hasParent() bool { return s.span != spanID{} }
@@ -53,9 +56,61 @@ type ConversationOption func(*conversationScope)
 // User sets who the conversation is with.
 func User(id string) ConversationOption { return func(s *conversationScope) { s.user = id } }
 
+func normalizeRunKind(kind string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "automated", "scheduled", "test":
+		return "automated"
+	default:
+		return ""
+	}
+}
+
+func runKindFromTags(tags []string) string {
+	for _, tag := range tags {
+		if k := normalizeRunKind(tag); k != "" {
+			return k
+		}
+	}
+	return ""
+}
+
 // Tags adds labels to every turn of the conversation.
 func Tags(tags ...string) ConversationOption {
 	return func(s *conversationScope) { s.tags = append(s.tags, tags...) }
+}
+
+// RunKind classifies every span in the conversation. Accepted values are "automated", "scheduled",
+// and "test" (normalized case-insensitively to "automated"). Unknown or empty values are ignored.
+// It never sets zoroval.test.
+func RunKind(kind string) ConversationOption {
+	return func(s *conversationScope) { s.runKind = normalizeRunKind(kind) }
+}
+
+func withRunKind(ctx context.Context, kind string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	normalized := normalizeRunKind(kind)
+	if normalized == "" {
+		return ctx
+	}
+	s := spanFrom(ctx)
+	if s.skip || s.runKind == normalized {
+		return ctx
+	}
+	s.runKind = normalized
+	return context.WithValue(ctx, contextKey{}, s)
+}
+
+// Automated marks ctx so every span and model call under it carries zoroval.run.kind = "automated".
+// It does not set zoroval.test, which is reserved for zoroval doctor checks.
+func Automated(ctx context.Context) context.Context {
+	return withRunKind(ctx, "automated")
+}
+
+// Scheduled marks ctx as an automated scheduled run (zoroval.run.kind = "automated").
+func Scheduled(ctx context.Context) context.Context {
+	return withRunKind(ctx, "scheduled")
 }
 
 // Ignore returns a context in which Zoroval tracing is suppressed for model calls and observations.
@@ -85,6 +140,9 @@ func Conversation(ctx context.Context, id string, opts ...ConversationOption) co
 	scope := &conversationScope{id: id}
 	for _, opt := range opts {
 		opt(scope)
+	}
+	if scope.runKind == "" {
+		scope.runKind = runKindFromTags(scope.tags)
 	}
 	s.conversation = scope
 	return context.WithValue(ctx, contextKey{}, s)

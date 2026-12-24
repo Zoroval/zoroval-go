@@ -38,6 +38,7 @@ type config struct {
 	hashUserID                    bool
 	userIDSalt                    string
 	captureUngrouped              bool
+	runKind                       string
 
 	maxCallBytes     int64 // captured bytes of one request or one reply
 	maxCaptureBytes  int64 // captured bytes held by all calls, until the worker has read them
@@ -95,6 +96,11 @@ func WithUserIDSalt(salt string) Option { return func(c *config) { c.userIDSalt 
 // WithCaptureUngrouped controls whether model calls without a conversation, parent span, or OpenAI
 // Responses grouping field are recorded. Default is true.
 func WithCaptureUngrouped(on bool) Option { return func(c *config) { c.captureUngrouped = on } }
+
+// WithRunKind sets the default zoroval.run.kind attribute for spans emitted by this process.
+// Accepted values are "automated", "scheduled", and "test" (normalized case-insensitively to
+// "automated"). Unknown or empty values are ignored. It never sets zoroval.test.
+func WithRunKind(kind string) Option { return func(c *config) { c.runKind = normalizeRunKind(kind) } }
 
 func resolve(opts []Option) *config {
 	c := &config{
