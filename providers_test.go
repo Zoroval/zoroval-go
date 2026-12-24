@@ -290,3 +290,117 @@ func TestStopSignalLosesNothing(t *testing.T) {
 		t.Errorf("%d calls made, %d arrived", calls, len(g.spans))
 	}
 }
+
+func TestOpenAICompatibleReasoningAndGroqUsage(t *testing.T) {
+	g := newGateway(t)
+	begin(t, g.URL)
+
+	routes := map[string]struct {
+		contentType string
+		body        string
+	}{
+		"deepseek-whole": {
+			contentType: "application/json",
+			body:        `{"id":"ds_1","model":"deepseek-reasoner","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","reasoning_content":"step 1","content":"42"}}],"usage":{"prompt_tokens":10,"completion_tokens":8,"completion_tokens_details":{"reasoning_tokens":5}}}`,
+		},
+		"deepseek-stream": {
+			contentType: "text/event-stream",
+			body: strings.Join([]string{
+				`data: {"id":"ds_2","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"think "}}]}`,
+				`data: {"id":"ds_2","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"reasoning_content":"more"}}]}`,
+				`data: {"id":"ds_2","model":"deepseek-reasoner","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}`,
+				`data: [DONE]`,
+			}, "\n\n") + "\n\n",
+		},
+		"openrouter-reasoning": {
+			contentType: "application/json",
+			body:        `{"id":"or_1","model":"anthropic/claude-sonnet-4","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","reasoning":"plan first","content":"ok"}}],"usage":{"prompt_tokens":6,"completion_tokens":4}}`,
+		},
+		"openrouter-details-stream": {
+			contentType: "text/event-stream",
+			body: strings.Join([]string{
+				`data: {"id":"or_2","model":"openai/o3","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.text","text":"alpha "}]}}]}`,
+				`data: {"id":"or_2","model":"openai/o3","choices":[{"index":0,"delta":{"reasoning_details":[{"type":"reasoning.summary","summary":"beta"}]}}]}`,
+				`data: {"id":"or_2","model":"openai/o3","choices":[{"index":0,"delta":{"content":"yes"},"finish_reason":"stop"}]}`,
+				`data: [DONE]`,
+			}, "\n\n") + "\n\n",
+		},
+		"groq-stream": {
+			contentType: "text/event-stream",
+			body: strings.Join([]string{
+				`data: {"id":"gq_1","model":"llama-3.3-70b","choices":[{"index":0,"delta":{"content":"fast"}}]}`,
+				`data: {"id":"gq_1","model":"llama-3.3-70b","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"x_groq":{"usage":{"prompt_tokens":7,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":2},"completion_tokens_details":{"reasoning_tokens":1}}}}`,
+				`data: [DONE]`,
+			}, "\n\n") + "\n\n",
+		},
+	}
+
+	hc := &http.Client{Transport: Transport(roundTrip(func(r *http.Request) (*http.Response, error) {
+		raw, _ := io.ReadAll(r.Body)
+		for key, resp := range routes {
+			if strings.Contains(string(raw), `"`+key+`"`) {
+				return &http.Response{
+					StatusCode: 200,
+					Header:     http.Header{"Content-Type": []string{resp.contentType}},
+					Body:       io.NopCloser(strings.NewReader(resp.body)),
+				}, nil
+			}
+		}
+		return &http.Response{StatusCode: 404, Body: io.NopCloser(strings.NewReader(""))}, nil
+	}))}
+
+	calls := []struct {
+		url  string
+		body string
+	}{
+		{"https://api.deepseek.com/v1/chat/completions", `{"model":"deepseek-whole","messages":[{"role":"assistant","reasoning_content":"prior","content":"prev"},{"role":"user","content":"q"}]}`},
+		{"https://api.deepseek.com/v1/chat/completions", `{"model":"deepseek-stream","stream":true,"messages":[{"role":"user","content":"q"}]}`},
+		{"https://openrouter.ai/api/v1/chat/completions", `{"model":"openrouter-reasoning","messages":[{"role":"user","content":"q"}]}`},
+		{"https://openrouter.ai/api/v1/chat/completions", `{"model":"openrouter-details-stream","stream":true,"messages":[{"role":"user","content":"q"}]}`},
+		{"https://api.groq.com/openai/v1/chat/completions", `{"model":"groq-stream","stream":true,"messages":[{"role":"user","content":"q"}]}`},
+	}
+	for _, c := range calls {
+		if _, err := post(t, hc, context.Background(), c.url, c.body); err != nil {
+			t.Fatal(c.url, err)
+		}
+	}
+	flushNow(t)
+
+	check := func(name string, want map[string]any) {
+		t.Helper()
+		got := g.named(t, name).attrs
+		for key, value := range want {
+			if got[key] != value {
+				t.Errorf("%s %s:\n got  %v\n want %v", name, key, got[key], value)
+			}
+		}
+	}
+	check("chat deepseek-whole", map[string]any{
+		"gen_ai.provider.name":                 "deepseek",
+		"gen_ai.input.messages":                `[{"role":"assistant","parts":[{"type":"reasoning","content":"prior"}]},{"role":"assistant","parts":[{"type":"text","content":"prev"}]},{"role":"user","parts":[{"type":"text","content":"q"}]}]`,
+		"gen_ai.output.messages":               `[{"role":"assistant","parts":[{"type":"reasoning","content":"step 1"}]},{"role":"assistant","parts":[{"type":"text","content":"42"}],"finish_reason":"stop"}]`,
+		"gen_ai.usage.input_tokens":            "10",
+		"gen_ai.usage.output_tokens":           "8",
+		"gen_ai.usage.reasoning.output_tokens": "5",
+	})
+	check("chat deepseek-stream", map[string]any{
+		"gen_ai.provider.name":   "deepseek",
+		"gen_ai.output.messages": `[{"role":"assistant","parts":[{"type":"reasoning","content":"think more"}]},{"role":"assistant","parts":[{"type":"text","content":"done"}],"finish_reason":"stop"}]`,
+	})
+	check("chat openrouter-reasoning", map[string]any{
+		"gen_ai.provider.name":   "openrouter",
+		"gen_ai.output.messages": `[{"role":"assistant","parts":[{"type":"reasoning","content":"plan first"}]},{"role":"assistant","parts":[{"type":"text","content":"ok"}],"finish_reason":"stop"}]`,
+	})
+	check("chat openrouter-details-stream", map[string]any{
+		"gen_ai.provider.name":   "openrouter",
+		"gen_ai.output.messages": `[{"role":"assistant","parts":[{"type":"reasoning","content":"alpha beta"}]},{"role":"assistant","parts":[{"type":"text","content":"yes"}],"finish_reason":"stop"}]`,
+	})
+	check("chat groq-stream", map[string]any{
+		"gen_ai.provider.name":                 "groq",
+		"gen_ai.output.messages":               `[{"role":"assistant","parts":[{"type":"text","content":"fast"}],"finish_reason":"stop"}]`,
+		"gen_ai.usage.input_tokens":            "7",
+		"gen_ai.usage.output_tokens":           "3",
+		"gen_ai.usage.cache_read.input_tokens": "2",
+		"gen_ai.usage.reasoning.output_tokens": "1",
+	})
+}

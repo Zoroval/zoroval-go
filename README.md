@@ -74,11 +74,12 @@ zoroval.Shutdown(wait)
 | Call | What it does |
 |---|---|
 | `Init(options...)` | Starts tracing. Without a key it does nothing. Safe to call twice. |
-| `Conversation(ctx, id, User(...), Tags(...))` | Every turn and call under this context joins one trace. |
+| `Conversation(ctx, id, User(...), Tags(...), RunKind(...))` | Every turn and call under this context joins one trace. |
 | `StartTurn(ctx, input)` | One user turn. |
 | `StartTrace(ctx, name)` | One run of an agent or job that is not a chat. |
 | `StartStep(ctx, name)` | A piece of work inside it. |
 | `StartTool(ctx, name, arguments)` | One tool run. It is linked to the model's tool call. |
+| `Automated(ctx)`, `Scheduled(ctx)` | Marks spans and model calls under this context with `zoroval.run.kind = "automated"`. |
 | `Ignore(ctx)` | Suppresses tracing for model calls and observations under this context, even inside a conversation. |
 | `Flush(ctx)`, `Shutdown(ctx)` | Send what is waiting. |
 | `Status()` | How many spans were sent, dropped, and skipped. |
@@ -92,6 +93,21 @@ Settings: `ZOROVAL_INGEST_KEY`, `ZOROVAL_SERVICE_NAME`, `ZOROVAL_ENVIRONMENT`, `
 - **Internal background helpers** (title generators, intent routers, topic workers): pass `zoroval.Ignore(ctx)` (for example, `zoroval.Ignore(context.WithoutCancel(ctx))`) or use an untraced client. `Ignore` is sticky and takes precedence over any active `Conversation` or parent span.
 
 By default, ungrouped model calls are still recorded (`ZOROVAL_CAPTURE_UNGROUPED=true`). To opt in to strict mode and skip model calls that have no active `Conversation`, parent span, or OpenAI Responses grouping field (`conversation`, `conversation.id`, or `previous_response_id`), pass `zoroval.WithCaptureUngrouped(false)` or set `ZOROVAL_CAPTURE_UNGROUPED=false`. Skipped calls are counted in `Status().SkippedUngrouped`.
+
+### Automated runs
+
+To separate scheduled jobs, synthetic checks, or other automated runs from live user traffic, mark the context with `zoroval.Automated(ctx)` (or `zoroval.Scheduled(ctx)`) or set a process default with `zoroval.WithRunKind("automated")`:
+
+```go
+ctx, trace := zoroval.StartTrace(zoroval.Automated(ctx), "nightly-digest")
+defer trace.End()
+```
+
+```go
+zoroval.Init(zoroval.WithRunKind("automated")) // accepts "automated", "scheduled", or "test"
+```
+
+Accepted values (`"automated"`, `"scheduled"`, `"test"`) normalize case-insensitively to `zoroval.run.kind = "automated"`, which propagates onto child spans and model calls without setting `zoroval.test` (reserved for `zoroval doctor`). Passing `Tags("automated")`, `Tags("scheduled")`, or `Tags("test")` on `Conversation` sets the same attribute. Unknown or empty values are ignored.
 
 ## Performance and reliability
 
