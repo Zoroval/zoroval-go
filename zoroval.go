@@ -37,6 +37,7 @@ type config struct {
 	redactFunc                    func(string) string
 	hashUserID                    bool
 	userIDSalt                    string
+	captureUngrouped              bool
 
 	maxCallBytes     int64 // captured bytes of one request or one reply
 	maxCaptureBytes  int64 // captured bytes held by all calls, until the worker has read them
@@ -91,16 +92,21 @@ func WithHashUserID() Option { return func(c *config) { c.hashUserID = true } }
 // WithUserIDSalt sets the salt used when WithHashUserID is enabled. It is independent of the ingest key.
 func WithUserIDSalt(salt string) Option { return func(c *config) { c.userIDSalt = salt } }
 
+// WithCaptureUngrouped controls whether model calls without a conversation, parent span, or OpenAI
+// Responses grouping field are recorded. Default is true.
+func WithCaptureUngrouped(on bool) Option { return func(c *config) { c.captureUngrouped = on } }
+
 func resolve(opts []Option) *config {
 	c := &config{
-		apiKey:      os.Getenv("ZOROVAL_INGEST_KEY"),
-		ingestURL:   envOr("ZOROVAL_INGEST_URL", defaultIngestURL),
-		service:     envOr("ZOROVAL_SERVICE_NAME", os.Getenv("OTEL_SERVICE_NAME")),
-		environment: os.Getenv("ZOROVAL_ENVIRONMENT"),
-		release:     os.Getenv("ZOROVAL_RELEASE"),
-		userIDSalt:  os.Getenv("ZOROVAL_USER_ID_SALT"),
-		sampleRate:  1,
-		enabled:     true,
+		apiKey:           os.Getenv("ZOROVAL_INGEST_KEY"),
+		ingestURL:        envOr("ZOROVAL_INGEST_URL", defaultIngestURL),
+		service:          envOr("ZOROVAL_SERVICE_NAME", os.Getenv("OTEL_SERVICE_NAME")),
+		environment:      os.Getenv("ZOROVAL_ENVIRONMENT"),
+		release:          os.Getenv("ZOROVAL_RELEASE"),
+		userIDSalt:       os.Getenv("ZOROVAL_USER_ID_SALT"),
+		sampleRate:       1,
+		enabled:          true,
+		captureUngrouped: true,
 
 		maxCallBytes:     16 << 20,
 		maxCaptureBytes:  64 << 20,
@@ -123,6 +129,10 @@ func resolve(opts []Option) *config {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("ZOROVAL_HASH_USER_ID"))) {
 	case "1", "true", "yes", "on":
 		c.hashUserID = true
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("ZOROVAL_CAPTURE_UNGROUPED"))) {
+	case "0", "false", "no", "off":
+		c.captureUngrouped = false
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -215,12 +225,13 @@ func Shutdown(ctx context.Context) error {
 
 // Stats reports what tracing has done in this process.
 type Stats struct {
-	Enabled   bool
-	Sent      int64  // spans the gateway accepted
-	Dropped   int64  // spans lost to full queues, refusals or age
-	Waiting   int64  // spans captured and not yet sent
-	Trimmed   int64  // calls recorded without their full content: too large, or too much at once
-	LastError string // why the last send failed; empty after a success
+	Enabled          bool
+	Sent             int64  // spans the gateway accepted
+	Dropped          int64  // spans lost to full queues, refusals or age
+	Waiting          int64  // spans captured and not yet sent
+	Trimmed          int64  // calls recorded without their full content: too large, or too much at once
+	SkippedUngrouped int64  // model calls skipped because captureUngrouped is false and they had no grouping context
+	LastError        string // why the last send failed; empty after a success
 }
 
 // Status returns the current Stats. After Shutdown it returns the final ones.
@@ -237,7 +248,13 @@ func Status() Stats {
 }
 
 func (c *client) stats() Stats {
-	s := Stats{Sent: c.sent.Load(), Dropped: c.dropped.Load(), Waiting: c.waiting.Load(), Trimmed: c.trimmed.Load()}
+	s := Stats{
+		Sent:             c.sent.Load(),
+		Dropped:          c.dropped.Load(),
+		Waiting:          c.waiting.Load(),
+		Trimmed:          c.trimmed.Load(),
+		SkippedUngrouped: c.skippedUngrouped.Load(),
+	}
 	if e := c.lastError.Load(); e != nil {
 		s.LastError = *e
 	}

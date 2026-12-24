@@ -405,9 +405,9 @@ func (a *app) readCode(r *report, packages map[string]*goPackage, modules map[st
 	}
 	for _, c := range r.LLMCalls {
 		if c.bare {
-			fix := "Pass the ctx of the request instead."
+			fix := "For user chat calls, pass the chat ctx; for non-chat jobs, wrap with zoroval.StartTrace(ctx, name); for internal background helpers (title generators, intent routers, topic workers), use zoroval.Ignore(ctx) or an untraced client."
 			if strings.HasPrefix(c.reason, "http.") {
-				fix = "Use http.NewRequestWithContext with the ctx of the request."
+				fix = "Use http.NewRequestWithContext: for user chat calls, pass the chat ctx; for non-chat jobs, wrap with zoroval.StartTrace(ctx, name); for internal background helpers (title generators, intent routers, topic workers), use zoroval.Ignore(ctx) or an untraced client."
 			}
 			r.Warnings = append(r.Warnings, warning{c.File, c.Line, "no_chat_context",
 				fmt.Sprintf("the model call uses %s, so it does not join a chat. %s", c.reason, fix)})

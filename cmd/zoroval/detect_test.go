@@ -104,8 +104,13 @@ func TestDetectOfficialClients(t *testing.T) {
 		"`go get github.com/zoroval/zoroval-go`", "`zoroval.Init()` at the start of main in cmd/api/main.go:10",
 		"OpenAI client: pass `option.WithMiddleware(zoroval.Middleware())` to `openai.NewClient` (internal/chat/chat.go:23)",
 		"Anthropic client: pass `option.WithMiddleware(zoroval.Middleware())`",
-		"`ctx = zoroval.Conversation(ctx, req.SessionID)`", "zoroval.Shutdown(ctx)", "Go does not read .env", "authorized production deployment")
+		"`ctx = zoroval.Conversation(ctx, req.SessionID)`", "zoroval.StartTrace(ctx, name)", "zoroval.Ignore(ctx)", "zoroval.Shutdown(ctx)", "Go does not read .env", "authorized production deployment")
 	contains(t, out, "Cases: 1, 7, 9; explain only: 8", "LLM call: internal/chat/chat.go:37", "Warning: cmd/api/main.go:11", "Plan:")
+	for _, w := range r.Warnings {
+		if w.Kind == "no_chat_context" {
+			contains(t, w.Message, "zoroval.StartTrace(ctx, name)", "zoroval.Ignore(ctx)", "untraced client")
+		}
+	}
 }
 
 func TestDetectHTTPClientLibraries(t *testing.T) {
@@ -137,6 +142,7 @@ func TestDetectPlainHTTP(t *testing.T) {
 		"main.go:35 gemini net/http generateContent",
 		"main.go:39 openai net/http responses")
 	same(t, "warnings", r.Warnings, "main.go:35 no_chat_context")
+	contains(t, r.Warnings[0].Message, "http.NewRequestWithContext", "zoroval.StartTrace(ctx, name)", "zoroval.Ignore(ctx)", "untraced client")
 	contains(t, strings.Join(r.Plan, "\n"), "Plain HTTP calls (main.go:24, main.go:29, main.go:35 and 1 more)", "ask the developer which variable is the chat id")
 }
 

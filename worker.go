@@ -31,13 +31,14 @@ type client struct {
 	out outbox
 	zip *gzip.Writer // sender only
 
-	waiting   atomic.Int64
-	sent      atomic.Int64
-	dropped   atomic.Int64
-	trimmed   atomic.Int64
-	reported  atomic.Int64 // drops the gateway has been told about
-	lastError atomic.Pointer[string]
-	logged    sync.Map
+	waiting          atomic.Int64
+	sent             atomic.Int64
+	dropped          atomic.Int64
+	trimmed          atomic.Int64
+	skippedUngrouped atomic.Int64
+	reported         atomic.Int64 // drops the gateway has been told about
+	lastError        atomic.Pointer[string]
+	logged           sync.Map
 
 	poke    chan struct{}        // tells the worker that someone waits for everything
 	retries retries              // worker only
@@ -240,6 +241,12 @@ func (c *client) trimBuffers() {
 			*b = nil
 		}
 	}
+}
+
+func (c *client) skipUngrouped() {
+	c.skippedUngrouped.Add(1)
+	c.logOnce("skip_ungrouped", "zoroval: skipped an ungrouped model call because captureUngrouped is false. "+
+		"Use zoroval.Conversation(ctx, chatID), zoroval.StartTrace(ctx, name), or zoroval.Ignore(ctx).")
 }
 
 func (c *client) logOnce(key, message string) {

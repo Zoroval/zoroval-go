@@ -34,6 +34,19 @@ func newReader(k *call) reader {
 	return &reply{api: k.api}
 }
 
+func isScoped(parent spanContext, hasBodyGrouping bool) bool {
+	return parent.conversation != nil || parent.hasParent() || hasBodyGrouping
+}
+
+func hasRequestGrouping(format api, body any) bool {
+	if format != apiOpenAIResponses {
+		return false
+	}
+	return strings.TrimSpace(str(get(body, "previous_response_id"))) != "" ||
+		strings.TrimSpace(str(get(body, "conversation"))) != "" ||
+		strings.TrimSpace(str(get(body, "conversation", "id"))) != ""
+}
+
 // readCall turns a captured HTTP call into its span. nil means it was not a model call.
 func (c *client) readCall(k *call, p *pacer) *span {
 	r := newReader(k)
@@ -53,10 +66,12 @@ func (c *client) readCall(k *call, p *pacer) *span {
 		s.set("server.port", port)
 	}
 
-	if k.req.over || k.resp.over {
-		c.trimmed.Add(1)
-	}
 	if k.req.over {
+		if !c.cfg.captureUngrouped && !isScoped(k.parent, false) {
+			c.skipUngrouped()
+			return nil
+		}
+		c.trimmed.Add(1)
 		s.truncated++ // too large to keep: the call is recorded without its input
 		s.set("gen_ai.request.model", "")
 	} else {
@@ -64,6 +79,13 @@ func (c *client) readCall(k *call, p *pacer) *span {
 		body, err := parseJSON(c.scratch, p)
 		if err != nil || !r.accepts(body) {
 			return nil
+		}
+		if !c.cfg.captureUngrouped && !isScoped(k.parent, hasRequestGrouping(k.api, body)) {
+			c.skipUngrouped()
+			return nil
+		}
+		if k.resp.over {
+			c.trimmed.Add(1)
 		}
 		if k.attempt != "" { // the client library tries again on its own: see retries.go
 			k.key = retryKey{k.parent.trace, k.parent.span, k.host, maphash.Bytes(hashSeed, c.scratch)}
