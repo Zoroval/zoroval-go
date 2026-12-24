@@ -153,7 +153,20 @@ func (c *client) newSpan(sc spanContext, name string, kind int, start, end time.
 		s.set("zoroval.conversation.id", s.conversation)
 		s.set("gen_ai.conversation.id", s.conversation)
 	}
+	if rk := c.effectiveRunKind(sc); rk != "" {
+		s.set("zoroval.run.kind", rk)
+	}
 	return s
+}
+
+func (c *client) effectiveRunKind(sc spanContext) string {
+	if sc.runKind != "" {
+		return sc.runKind
+	}
+	if sc.conversation != nil && sc.conversation.runKind != "" {
+		return sc.conversation.runKind
+	}
+	return c.cfg.runKind
 }
 
 // setRoot adds what only the top span of a turn carries.
